@@ -27,7 +27,10 @@ public sealed class ZNet
     public static ZNet instance = new();
     public static World World = new();
     public long GetWorldUID() => World.m_uid;
+    public bool IsServer() => true;
+    public bool HaveStopped => false;
 }
+public sealed class WorldGenerator { public static WorldGenerator instance = new(); }
 public sealed class ZDOMan { public static ZDOMan instance = new(); }
 public sealed class ZNetView
 {

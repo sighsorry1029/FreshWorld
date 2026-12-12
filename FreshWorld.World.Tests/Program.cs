@@ -52,6 +52,7 @@ var tests = new (string Name, Action Body)[]
     ("PoV protection observes late controllers and retains completion only until the next run", PovBlightLifetime),
     ("PoV guards recursive and group deletion without blocking native event cleanup", PovDeletion),
     ("zone reset preserves a natural runic deposit and its damage while deleting its neighbors", RunicVeinRetention),
+    ("zone reset preserves only placed mirror totems and their capture records", MirrorTotemRetention),
     ("PoV vegetation checks saved sectors and borders but excludes queued deletions", PovVegetationNeighbors),
     ("sector and world enumeration return snapshots", Snapshots),
     ("native sector query includes portals and isolates shared out-of-map buckets", SectorPortals),
@@ -84,6 +85,11 @@ var tests = new (string Name, Action Body)[]
     ("group revalidation detects added moved replaced and relinked objects", GroupRevalidation),
     ("group completion refuses callback-created queued objects and protects unindexed children", GroupQueuedResidue),
     ("group diagnostics are bounded and cannot replace a deletion failure", GroupDiagnostics),
+    ("a post-delete residue gives the exact failed IDs and holds its entire generation unit", LocalPostDeleteResidue),
+    ("post-delete diagnostics bound actual failures and preserve the original error when logging fails", ResidualDiagnosticLimits),
+    ("a post-delete residue with uncertain scope or changed state stays fatal", UnsafePostDeleteResidue),
+    ("a location deletion plan cannot authorize recovery from a zone-only failure", LocationPostDeleteResidue),
+    ("a scene view mapped to another ZDO cannot qualify for a residual skip", WrongSceneDeletionTarget),
     ("native pending registrations are detected without a scene root", RootlessPendingLoad),
     ("terrain recalculation invalidates build data", TerrainRebuild),
     ("large destruction notifications are limited to ten thousand IDs", DestroyBatch),
@@ -736,6 +742,158 @@ static void GroupDiagnostics()
     True(GameWorld.IsGenerated(anchor)); Equal(0, ZDOMan.instance.Destroyed.Count);
 }
 
+static void LocalPostDeleteResidue()
+{
+    foreach (var grouped in new[] { false, true })
+    {
+        Reset();
+        var anchor = new Vector2s(4, -2);
+        var spillover = new Vector2s(5, -2);
+        var sectors = grouped ? new HashSet<Vector2s> { anchor, spillover } : [anchor];
+        foreach (var sector in sectors)
+        {
+            ZoneSystem.instance.AddGenerated(sector);
+            ZoneSystem.instance.m_locationInstances[sector] = new() { m_placed = true };
+        }
+
+        // More intentional survivors than the diagnostic limit: none should crowd out the actual failure.
+        var retained = Enumerable.Range(1, 10).Select(id => new ZDO(id, "retained", ZoneSystem.GetZonePos(anchor))).ToHashSet();
+        foreach (var item in retained) ZDOMan.instance.Add(item);
+        var previous = new ZDO(30, "earlier-deletion", new(640, 0, 0));
+        ZDOMan.instance.Add(previous);
+        ZDOMan.instance.DestroyZDO(previous);
+        var removed = new ZDO(11, "stone", ZoneSystem.GetZonePos(anchor));
+        var failedZone = grouped ? spillover : anchor;
+        var residual = new ZDO(12, "unregistered-prefab", ZoneSystem.GetZonePos(failedZone));
+        ZDOMan.instance.Add(removed);
+        ZDOMan.instance.Add(residual);
+        var attempts = 0;
+        ZDOMan.instance.SuppressDestroy = item =>
+        {
+            if (item != residual) return false;
+            attempts++;
+            return true;
+        };
+        var messages = new List<string>();
+        var operation = new ProbeReset(new()
+        {
+            RunId = "post-delete-test", Warn = messages.Add, RetainObject = retained.Contains,
+            ZoneGroups = grouped ? new Dictionary<Vector2s, HashSet<Vector2s>> { [anchor] = sectors } : null
+        });
+        try { operation.Run(anchor); throw new Exception("Expected a residual zone reset failure."); }
+        catch (ZoneResetResidualException error) { True(sectors.SetEquals(error.Zones)); }
+
+        Equal(1, attempts);
+        True(!removed.Valid && residual.Valid && !ZDOMan.instance.DestructionQueue.Contains(residual.m_uid));
+        True(ZDOMan.instance.DestructionQueue.Contains(previous.m_uid));
+        True(retained.All(item => item.Valid && item.Owner == 0));
+        True(sectors.All(sector => GameWorld.IsGenerated(sector) && ZoneSystem.instance.m_locationInstances[sector].m_placed));
+        var summary = messages.Single(line => line.StartsWith("Zone reset residue:"));
+        True(summary.Contains("runId=post-delete-test") && summary.Contains("phase=PostDelete") &&
+            summary.Contains("unit=" + (grouped ? "group" : "single")));
+        var detail = messages.Single(line => line.StartsWith("Zone reset object:"));
+        True(detail.Contains("id=" + residual.m_uid) && detail.Contains("hash=" + residual.GetPrefab()) &&
+            detail.Contains("prefab=unknown") && detail.Contains("zone=" + failedZone) &&
+            detail.Contains("deletePath=ZDOMan.DestroyZDO") && detail.Contains("localOwnerNow=true") &&
+            detail.Contains("sceneTargetNow=absent"));
+    }
+}
+
+static void UnsafePostDeleteResidue()
+{
+    foreach (var reason in new[] { "extra-sector", "external-queue", "drained-queue", "lost-retention", "owner-change", "pending-load", "new-object" })
+    {
+        Reset();
+        var anchor = new Vector2s(3, 0);
+        ZoneSystem.instance.AddGenerated(anchor);
+        var residual = new ZDO(1, "stone", ZoneSystem.GetZonePos(anchor));
+        var held = new ZDO(2, "retained", ZoneSystem.GetZonePos(anchor));
+        ZDOMan.instance.Add(held);
+        ZDOMan.instance.Add(residual);
+        if (reason == "drained-queue") ZDOMan.instance.DestructionQueue.Add(residual.m_uid);
+        var retain = true;
+        var args = new OperationParameters { RetainObject = item => item == held && retain };
+        var external = new ZDO(3, "dungeon-content", new Vector3(640, 5000, 0));
+        if (reason == "extra-sector" || reason == "external-queue")
+            ZDOMan.instance.Add(external);
+        if (reason == "extra-sector")
+        {
+            args.PrepareDungeonReset = _ => new DungeonResetPlan(args.RetainObject, [external], () => { });
+        }
+        ZDOMan.instance.SuppressDestroy = item =>
+        {
+            if (item != residual) return false;
+            if (reason == "lost-retention") retain = false;
+            if (reason == "owner-change") residual.SetOwner(99);
+            if (reason == "pending-load") ZoneSystem.instance.SetLoadingInZone(residual);
+            if (reason == "new-object") ZDOMan.instance.Add(new ZDO(4, "new-wall", ZoneSystem.GetZonePos(anchor)));
+            if (reason == "external-queue") ZDOMan.instance.DestroyZDO(external);
+            if (reason == "drained-queue") ZDOMan.instance.DestructionQueue.Clear();
+            return true;
+        };
+        ExpectFatalDeletion(() => new ProbeReset(args).Run(anchor), reason);
+        True(GameWorld.IsGenerated(anchor));
+        True(residual.Valid && held.Valid);
+    }
+}
+
+static void ResidualDiagnosticLimits()
+{
+    var anchor = new Vector2s(0, 0);
+    ZoneSystem.instance.AddGenerated(anchor);
+    for (var id = 1; id <= 11; id++)
+        ZDOMan.instance.Add(new ZDO(id, "failed-ore", new()));
+    ZDOMan.instance.SuppressDestroy = _ => true;
+    var messages = new List<string>();
+    var args = new OperationParameters { RetainObject = _ => false, Warn = messages.Add };
+    Throws<ZoneResetResidualException>(() => new ProbeReset(args).Run(anchor));
+    Equal(8, messages.Count(line => line.StartsWith("Zone reset object:")));
+    True(messages.Any(line => line.Contains("3 additional objects omitted")));
+
+    args.Warn = _ => throw new IOException("logging failure");
+    try { new ProbeReset(args).Run(anchor); throw new Exception("Missing post-delete failure."); }
+    catch (ZoneResetResidualException) { throw new Exception("Unreported residue was recoverable."); }
+    catch (InvalidOperationException error) { True(error.Message.Contains("deletion queue")); }
+}
+
+static void ExpectFatalDeletion(Action run, string reason)
+{
+    try { run(); }
+    catch (ZoneResetResidualException) { throw new Exception("Unsafe residual was recoverable: " + reason); }
+    catch (InvalidOperationException) { return; }
+    throw new Exception("Expected fatal deletion failure: " + reason);
+}
+
+static void LocationPostDeleteResidue()
+{
+    var anchor = new Vector2s(1, 0);
+    ZoneSystem.instance.AddGenerated(anchor);
+    var chest = new ZDO(1, "dungeon-chest", ZoneSystem.GetZonePos(anchor));
+    ZDOMan.instance.Add(chest);
+    ZDOMan.instance.SuppressDestroy = _ => true;
+    var plan = new GameWorld.ZoneDeletionPlan([anchor], true, false, null, selectObject: _ => true);
+    plan.Capture();
+    ExpectFatalDeletion(plan.Delete, "location-only deletion");
+    True(chest.Valid && GameWorld.IsGenerated(anchor));
+}
+
+static void WrongSceneDeletionTarget()
+{
+    var zone = new Vector2s(1, 0);
+    ZoneSystem.instance.AddGenerated(zone);
+    var intended = new ZDO(11, "ore", ZoneSystem.GetZonePos(zone));
+    var foreign = new ZDO(12, "piece", new(640, 0, 0));
+    ZDOMan.instance.Add(intended);
+    ZDOMan.instance.Add(foreign);
+    var view = new ZNetView(intended);
+    ZNetScene.instance.Add(intended, view);
+    // Native Destroy(GameObject) asks the GameObject for its view again.
+    view.gameObject.AddComponent(new ZNetView(foreign));
+    ExpectFatalDeletion(() => new ProbeReset(new() { RetainObject = _ => false }).Run(zone), "foreign scene view");
+    Equal(0, ZNetScene.instance.DestroyCalls);
+    True(intended.Valid && foreign.Valid && GameWorld.IsGenerated(zone));
+}
+
 static void PartialDeletionBorders()
 {
     var zone = new Vector2s(0, 0);
@@ -1150,6 +1308,7 @@ static void PovSwitches()
     var altar = PovObject(1, "PT_WardenAltar", 0);
     var controller = PovObject(2, "PT_CorruptionZone", 1, "event", "pt_blight_uid");
     var monolith = PovObject(3, "PT_RuneMonolith", 2, "event");
+    var shrine = PovObject(4, "PT_BlightShrine", 3, "event", "pt_blight_uid");
     foreach (var protectAltars in new[] { true, false })
     foreach (var protectBlight in new[] { true, false })
     {
@@ -1157,6 +1316,7 @@ static void PovSwitches()
         Equal(protectAltars, pov.IsProtectedObject(altar));
         Equal(protectBlight, pov.IsProtectedObject(controller));
         Equal(protectBlight, pov.IsProtectedObject(monolith));
+        Equal(protectBlight, pov.IsProtectedObject(shrine));
         var explicitProtection = new AlwaysProtectedObjects(new[] { "PT_WardenAltar" }, pov.IsProtectedObject);
         True(explicitProtection.IsProtectedObject(altar)); True(!explicitProtection.CanResetZone(new(0, 0)));
     }
@@ -1442,11 +1602,15 @@ static void PovBlight()
         var orphan = PovObject(7, "PT_RuneMonolith", 6, "missing"); orphan.Bools["pt_blight_own".GetStableHashCode()] = true;
         var unlinked = PovObject(8, "PT_RuneMonolith", 7);
         var wrongKey = PovObject(9, "PT_BlightAltar", 8, "event");
+        var shrine = PovObject(10, "PT_BlightShrine", 10, "event", "pt_blight_uid");
+        var orphanShrine = PovObject(11, "PT_BlightShrine", 11, "other", "pt_blight_uid");
+        var wrongShrineKey = PovObject(12, "PT_BlightShrine", 12, "event");
         var protection = PovProtection(); var active = state >= 0 && state <= 2;
-        Equal(active ? 4 : 0, protection.Capture());
-        foreach (var objective in new[] { controller, altar, monolith, boss })
+        Equal(active ? 5 : 0, protection.Capture());
+        foreach (var objective in new[] { controller, altar, monolith, boss, shrine })
             Equal(active, protection.IsProtectedObject(objective));
-        foreach (var other in new[] { vein, mob, orphan, unlinked, wrongKey }) True(!protection.IsProtectedObject(other));
+        foreach (var other in new[] { vein, mob, orphan, unlinked, wrongKey, orphanShrine, wrongShrineKey })
+            True(!protection.IsProtectedObject(other));
         True(protection.CanResetZone(new(3, 0))); // Replenished veins do not reserve their sectors.
         True(protection.CanResetZone(new(9, 0))); // Never a circle around the controller.
     }
@@ -1501,6 +1665,31 @@ static void PovDeletion()
     catch (InvalidOperationException) { }
     // PoV's normal cleanup calls the game, never FreshWorld's deletion helper.
     ZDOMan.instance.DestroyZDO(child); True(!child.Valid);
+}
+
+static void MirrorTotemRetention()
+{
+    var zone = new Vector2s(0, 0);
+    ZoneSystem.instance.AddGenerated(zone);
+    var placed = PovObject(1, "PoV_MirrorTotem", 0, "captured", "pt.mirror.rec");
+    placed.Ints["pt.mirror.lvl".GetStableHashCode()] = 7;
+    placed.Owner = 42;
+    var empty = PovObject(2, "PoV_MirrorTotem", 0);
+    var ordinary = PovObject(3, "rock4_copper", 0);
+    ordinary.Spawned = placed.m_uid;
+    var item = PovObject(4, "PT_MirrorTotem", 0);
+    var fullItem = PovObject(5, "PT_MirrorTotemFull", 0);
+    var mirror = PovObject(6, "PoV_Mirror", 0);
+
+    var pov = new PathOfValheimProtection(false, false, false, false, false);
+    pov.IndexSavedObject(placed);
+    True(pov.HasRetainableObjects);
+    var reset = new ProbeReset(new() { RetainObject = zdo => pov.ShouldRetainObject(zdo, false) });
+    True(reset.Run(zone));
+    True(!GameWorld.IsGenerated(zone) && placed.IsValid() && empty.IsValid());
+    True(!ordinary.IsValid() && !item.IsValid() && !fullItem.IsValid() && !mirror.IsValid());
+    True(placed.Owner == 42 && placed.GetString("pt.mirror.rec".GetStableHashCode()) == "captured");
+    Equal(7, placed.GetInt("pt.mirror.lvl".GetStableHashCode()));
 }
 
 static void RunicVeinRetention()

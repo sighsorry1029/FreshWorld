@@ -26,8 +26,10 @@ internal sealed class PathOfValheimProtection
     private static readonly int TreasureCache = "PoV_TreasureCache".GetStableHashCode();
     private static readonly int TreasureId = "pt.tmap.cache".GetStableHashCode();
     private static readonly int TreasureState = "pt.enc.state".GetStableHashCode();
+    private static readonly int MirrorTotem = "PoV_MirrorTotem".GetStableHashCode();
     private static readonly int Controller = "PT_CorruptionZone".GetStableHashCode();
     private static readonly int BlightAltar = "PT_BlightAltar".GetStableHashCode();
+    private static readonly int BlightShrine = "PT_BlightShrine".GetStableHashCode();
     private static readonly int Monolith = "PT_RuneMonolith".GetStableHashCode();
     private static readonly int Uid = "pt_blight_uid".GetStableHashCode();
     private static readonly int Zone = "pt_blight_zone".GetStableHashCode();
@@ -41,6 +43,7 @@ internal sealed class PathOfValheimProtection
     private readonly bool _protectMerchants;
     private readonly bool _protectTreasure;
     private readonly bool _protectDungeons;
+    private bool _mayHaveMirrorTotems;
     private PathOfValheimDungeons? _dungeons;
     public bool HasObjectiveProtection { get; private set; }
     private int _lastScanFrame = -1;
@@ -53,6 +56,7 @@ internal sealed class PathOfValheimProtection
         _protectDungeons = protectDungeons;
         if (Chainloader.PluginInfos.ContainsKey("treextr.pathofvalheiman"))
         {
+            _mayHaveMirrorTotems = true;
             HasRunicVeins = true;
             HasObjectiveProtection = protectAltars || protectBlight || protectMerchants || protectTreasure || protectDungeons;
             if (protectDungeons) _dungeons = new PathOfValheimDungeons();
@@ -60,7 +64,13 @@ internal sealed class PathOfValheimProtection
     }
 
     public bool IsRetainedDungeonObject(ZDO zdo) => _dungeons?.IsRetainedObject(zdo) == true;
-    public bool HasDungeons => _dungeons?.IsAvailable == true;
+    private bool HasDungeons => _dungeons?.IsAvailable == true;
+    public bool HasRetainableObjects => _mayHaveMirrorTotems || HasRunicVeins || HasDungeons;
+
+    public bool ShouldRetainObject(ZDO zdo, bool keepNaturalRunicVeins) =>
+        zdo.GetPrefab() == MirrorTotem ||
+        (HasDungeons && IsRetainedDungeonObject(zdo)) ||
+        (keepNaturalRunicVeins && HasRunicVeins && IsNaturalRunicVein(zdo));
 
     // Index before classifying objectives: their ZDO enumeration order is unrelated to the controller.
     public void CaptureControllers()
@@ -76,6 +86,7 @@ internal sealed class PathOfValheimProtection
     public void IndexSavedObject(ZDO zdo)
     {
         var prefab = zdo.GetPrefab();
+        if (prefab == MirrorTotem) _mayHaveMirrorTotems = true;
         if (!HasRunicVeins && IsNaturalRunicVein(zdo)) HasRunicVeins = true;
         if (_protectDungeons && PathOfValheimDungeons.IsRunPrefab(prefab))
             (_dungeons ??= new PathOfValheimDungeons()).RememberRoot(zdo);
@@ -125,7 +136,7 @@ internal sealed class PathOfValheimProtection
 
         // Borrowed natural objectives have own=false; ownership is not the link contract.
         // Ordinary Blight mobs and veins refill normally. The warden flag also covers PoV's fallback boss.
-        var uid = prefab == BlightAltar ? zdo.GetString(Uid) :
+        var uid = prefab == BlightAltar || prefab == BlightShrine ? zdo.GetString(Uid) :
             prefab == Monolith || zdo.GetBool(Warden) ? zdo.GetString(Zone) : "";
         if (string.IsNullOrEmpty(uid)) return false;
         if (_active.Contains(uid)) return Retain(zdo, true);

@@ -21,7 +21,7 @@ namespace FreshWorld
     {
         public const string Author = "sighsorry";
         public const string ModName = "FreshWorld";
-        public const string ModVersion = "1.2.4";
+        public const string ModVersion = "1.2.5";
         public const string ModGUID = Author + "." + ModName;
         public const string PluginGuid = ModGUID;
         public const string PluginName = ModName;
@@ -465,8 +465,10 @@ namespace FreshWorld
                 ", resources=" + settings.Options.VegetationEnabled + ", locations=" + settings.Options.LocationsEnabled +
                 "; safeZones=" + settings.Options.ZoneSafeZones + "/" + settings.Options.VegetationSafeZones + "/" +
                 settings.Options.LocationSafeZones + " (zones/resources/locations). ";
-            return policy + (last == null ? "Idle. No maintenance has run in this world's recorded history." :
-                "Idle. Last run: " + last.Status + " (" + last.Run.Id + ").");
+            if (last == null) return policy + "Idle. No maintenance has run in this world's recorded history.";
+            if (last.Status == RunStatus.Completed && last.Message.Length > 0)
+                return policy + "Idle. Last run: Partially completed (" + last.Run.Id + "). " + last.Message;
+            return policy + "Idle. Last run: " + last.Status + " (" + last.Run.Id + ").";
         }
 
         private void TryDispatch(ScheduledRun run)
@@ -549,8 +551,8 @@ namespace FreshWorld
                         {
                             if (success)
                             {
-                                activeScheduler.CompleteRun(run.Id, ReadClock());
-                                var exclusions = pipeline.PlanningExclusionSummary;
+                                var exclusions = pipeline.ExclusionSummary;
+                                activeScheduler.CompleteRun(run.Id, ReadClock(), exclusions);
                                 var result = exclusions == null ? "Completed" : "Partially completed";
                                 if (exclusions == null) Logger.LogInfo("Maintenance completed: " + run.Id);
                                 else Logger.LogWarning("Maintenance partially completed: " + run.Id + "; " + exclusions);
@@ -560,10 +562,14 @@ namespace FreshWorld
                             }
                             else
                             {
-                                activeScheduler.FailRun(run.Id, ReadClock(), failure?.Message ?? "World session ended or maintenance was cancelled.");
-                                Logger.LogWarning("Maintenance stopped; completed world changes remain. This run will not retry automatically: " + run.Id);
+                                var reason = failure?.Message ?? "World session ended or maintenance was cancelled.";
+                                var exclusions = pipeline.ExclusionSummary;
+                                if (exclusions != null) reason += " " + exclusions;
+                                activeScheduler.FailRun(run.Id, ReadClock(), reason);
+                                Logger.LogWarning("Maintenance stopped; completed world changes remain. This run will not retry automatically: " + run.Id +
+                                    (exclusions == null ? "" : ". " + exclusions));
                                 progress = "Stopped: " + (failure?.Message ?? "world session ended");
-                                requester?.Reply("Failed or interrupted " + run.Id + ": " + (failure?.Message ?? "world session ended") +
+                                requester?.Reply("Failed or interrupted " + run.Id + ": " + reason +
                                     ". Applied changes remain; this run will not retry automatically.");
                             }
                         }

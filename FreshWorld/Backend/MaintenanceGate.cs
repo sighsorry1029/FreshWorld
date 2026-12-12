@@ -6,6 +6,7 @@ namespace FreshWorld.Backend;
 internal static class MaintenanceGate
 {
     private static Lease? active;
+    internal static IDisposable? CurrentLease => active;
     public static bool IsActive => active != null;
     public static bool IsAvailable => !IsActive;
     public static IDisposable Acquire()

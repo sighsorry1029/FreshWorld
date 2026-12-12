@@ -40,6 +40,8 @@ internal sealed class MaintenancePipeline
     private readonly Dictionary<Vector2s, HashSet<Vector2s>> _locationZoneGroups = new();
     private readonly Dictionary<Vector2s, Vector2s> _locationGroupAnchors = new();
     private readonly HashSet<Vector2s> _completedZoneResets = new();
+    private readonly HashSet<Vector2s> _residualZones = new();
+    private int _residualUnits;
     private readonly Dictionary<ZoneSystem.ZoneLocation, LocationMetadataFallback> _metadataFallbacks = new();
     private readonly HashSet<string> _skippedLocationPrefabs = new(StringComparer.Ordinal);
     private readonly HashSet<Vector2s> _planningExcludedZones = new();
@@ -48,6 +50,17 @@ internal sealed class MaintenancePipeline
 
     public string? PlanningExclusionSummary => _skippedLocationPrefabs.Count == 0 ? null :
         $"{_skippedLocationPrefabs.Count} timed-out location prefab types, {_skippedLocationInstances} instances and {_planningExcludedZones.Count} sectors excluded for this run; eligible again on the next run.";
+
+    public string? ExclusionSummary
+    {
+        get
+        {
+            var planning = PlanningExclusionSummary;
+            if (_residualUnits == 0) return planning;
+            var residual = $"Completed zone resets: {_completedZoneResets.Count}. Units skipped after deletion started: {_residualUnits}. Possibly changed zones: {_residualZones.Count}. Skipped zones will be reconsidered on the next run.";
+            return planning == null ? residual : planning + " " + residual;
+        }
+    }
 
     public MaintenancePipeline(RunOptions options, bool includeVegetation, Action<string> log, Action<string> warn,
         int resetPercent = 100, string runId = "unknown")
@@ -114,9 +127,8 @@ internal sealed class MaintenancePipeline
                         ? CanResetZoneGroup(zone, group, protectedZones)
                         : CanResetZone(zone, _options.ZoneSafeZones, protectedZones),
                     maxZonesPerFrame: _options.MaxZonesPerFrame,
-                    frameBudgetMilliseconds: _options.FrameBudgetMilliseconds, warn: _warn);
+                    frameBudgetMilliseconds: _options.FrameBudgetMilliseconds, warn: _warn, excludeResidual: ExcludeResidual);
                 yield return Execute("Zone reset", operation);
-                _completedZoneResets.UnionWith(operation.Result.ChangedZones);
             }
 
             if (_includeVegetation && _options.VegetationEnabled)
@@ -162,7 +174,7 @@ internal sealed class MaintenancePipeline
                     var args = Parameters(safeZones);
                     args.LocationFootprints = _locationFootprints;
                     args.CanResetTerrain = CanResetTerrain;
-                    args.CanDeleteObject = zdo => !_planningExcludedZones.Contains(ZoneSystem.GetZone(zdo.GetPosition()));
+                    args.CanDeleteObject = zdo => !ExcludedForRun(ZoneSystem.GetZone(zdo.GetPosition()));
                     if (safeZones == 0)
                         _warn("LocationSafeZones=0: configured locations may remove player pieces inside their reset area.");
                     yield return Execute("Location reset", new TrackedRegenerateLocations(_log, ids, args,
@@ -187,6 +199,14 @@ internal sealed class MaintenancePipeline
             }
         }
     }
+
+    private void ExcludeResidual(ZoneResetResidualException failure)
+    {
+        _residualZones.UnionWith(failure.Zones);
+        _residualUnits++;
+    }
+
+    private bool ExcludedForRun(Vector2s zone) => _planningExcludedZones.Contains(zone) || _residualZones.Contains(zone);
 
     private int CaptureWorldProtection()
     {
@@ -249,8 +269,10 @@ internal sealed class MaintenancePipeline
             var result = operation.Result;
             if (!result.Finished || result.FailedCount > 0)
                 throw new InvalidOperationException($"{name} did not finish successfully ({result.FailedCount} failed zones).");
+            var residual = operation is TrackedResetZones && _residualUnits > 0
+                ? $", {_residualZones.Count} excluded after deletion started" : "";
             _log($"{name}: {result.ChangedZones.Count} changed, {result.SkippedZones.Count} skipped " +
-                $"({result.TimedOutZones.Count} timed out); {elapsed.Elapsed.TotalSeconds:F1}s total, " +
+                $"({result.TimedOutZones.Count} timed out){residual}; {elapsed.Elapsed.TotalSeconds:F1}s total, " +
                 $"{result.LoadWaitSeconds:F1}s waiting for zone or asset loading.");
         }
         finally
@@ -270,6 +292,7 @@ internal sealed class MaintenancePipeline
             }
             finally
             {
+                if (operation is TrackedResetZones) _completedZoneResets.UnionWith(operation.Result.ChangedZones);
                 _activeOperation = null;
                 if (IsSameWorld()) InvalidateCaches();
             }
@@ -286,6 +309,7 @@ internal sealed class MaintenancePipeline
         if (_selectedZones != null) current.IntersectWith(_selectedZones);
         current.ExceptWith(_reservedLocationZones);
         current.ExceptWith(_planningExcludedZones);
+        current.ExceptWith(_residualZones);
         return current;
     }
 
@@ -298,6 +322,7 @@ internal sealed class MaintenancePipeline
         current.ExceptWith(_completedZoneResets);
         current.ExceptWith(_planningExcludedAnchors);
         current.ExceptWith(_planningExcludedZones);
+        current.ExceptWith(_residualZones);
         return current;
     }
 
@@ -569,7 +594,7 @@ internal sealed class MaintenancePipeline
     private bool CanResetLocation(Vector2s anchor)
     {
         RequireWorld();
-        if (_planningExcludedAnchors.Contains(anchor) || _planningExcludedZones.Contains(anchor)) return false;
+        if (_planningExcludedAnchors.Contains(anchor) || ExcludedForRun(anchor)) return false;
         if (_completedZoneResets.Contains(anchor)) return false;
         if (_locationGroupAnchors.TryGetValue(anchor, out var representative) &&
             !HasUnchangedGroupLocations(_locationZoneGroups[representative])) return false;
@@ -682,17 +707,15 @@ internal sealed class MaintenancePipeline
 
     // Only these policies also protect terrain tiles. Keep ordinary base/player/EpicLoot rules separate.
     private bool CanResetTerrain(Vector2s zone) =>
-        !_planningExcludedZones.Contains(zone) &&
+        !ExcludedForRun(zone) &&
         _invasions.CanResetZone(zone) && _alwaysProtected.CanResetZone(zone);
 
     private OperationParameters Parameters(int safeZones, bool fullZoneReset = false)
     {
         var hollow = _odinsHollow;
-        bool KeepForeign(ZDO zdo) =>
-            (_pathOfValheim.HasDungeons && _pathOfValheim.IsRetainedDungeonObject(zdo)) ||
-            (_pathOfValheim.HasRunicVeins && (!fullZoneReset || !RunicVeinGeneration.Renewing) &&
-             PathOfValheimProtection.IsNaturalRunicVein(zdo));
-        Func<ZDO, bool>? pov = _pathOfValheim.HasDungeons || _pathOfValheim.HasRunicVeins ? KeepForeign : null;
+        Func<ZDO, bool>? pov = _pathOfValheim.HasRetainableObjects
+            ? zdo => _pathOfValheim.ShouldRetainObject(zdo, !fullZoneReset || !RunicVeinGeneration.Renewing)
+            : null;
         Func<ZDO, bool>? retain = pov;
         if (hollow != null)
             retain = pov == null ? hollow.IsRetainedObject : zdo => pov(zdo) || hollow.IsRetainedObject(zdo);
@@ -704,8 +727,11 @@ internal sealed class MaintenancePipeline
             ProtectEpicLoot = _options.EpicLootProtectionEnabled,
             ProtectEpicLootBounties = _options.EpicLootBountyProtectionEnabled,
             CanResetTerrain = zone => !_reservedLocationZones.Contains(zone) && CanResetTerrain(zone),
-            CanDeleteObject = zdo => !_reservedLocationZones.Contains(ZoneSystem.GetZone(zdo.GetPosition())) &&
-                !_planningExcludedZones.Contains(ZoneSystem.GetZone(zdo.GetPosition())),
+            CanDeleteObject = zdo =>
+            {
+                var zone = ZoneSystem.GetZone(zdo.GetPosition());
+                return !_reservedLocationZones.Contains(zone) && !ExcludedForRun(zone);
+            },
             AlwaysProtected = _alwaysProtected,
             RetainObject = retain,
             PrepareDungeonReset = hollow == null ? null : anchors => hollow.Prepare(anchors,

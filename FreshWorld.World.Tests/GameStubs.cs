@@ -78,6 +78,7 @@ public class ZDO(long id, string prefab, Vector3 position)
     public bool GetBool(int key) => Bools.GetValueOrDefault(key);
     public byte[]? GetByteArray(int key) => Bytes.GetValueOrDefault(key);
     public bool IsValid() => Valid;
+    public bool IsOwner() => Owner == ZDOMan.GetSessionID();
     public int GetPrefab() => prefabHash;
     public long GetLong(int key) => key == ZDOVars.s_creator ? Creator : 0;
     public Vector3 GetPosition() => position;
@@ -106,6 +107,7 @@ public class ZDOMan
     }
     public void SetDirtySector(ZDO zdo) => Dirtied.Add(zdo);
     public Action<ZDO>? AfterDestroy;
+    public Func<ZDO, bool>? SuppressDestroy;
     public bool DeferDeletion;
     public int SectorReads;
     private static int SectorToIndex(Vector2s zone) =>
@@ -121,6 +123,7 @@ public class ZDOMan
     public static long GetSessionID() => 987;
     public void DestroyZDO(ZDO zdo)
     {
+        if (SuppressDestroy?.Invoke(zdo) == true) return;
         Destroyed.Add(zdo); m_destroySendList.Add(zdo.m_uid);
         if (!DeferDeletion) { zdo.Valid = false; AfterDestroy?.Invoke(zdo); }
     }
@@ -166,7 +169,11 @@ public class ZNetScene
         return prefabs.GetValueOrDefault(hash);
     }
     public int DestroyCalls;
-    public void Add(ZDO zdo, ZNetView view) => m_instances[zdo] = view;
+    public void Add(ZDO zdo, ZNetView view)
+    {
+        view.gameObject.AddComponent(view);
+        m_instances[zdo] = view;
+    }
     public bool Has(ZDO zdo) => m_instances.ContainsKey(zdo);
     public ZNetView? FindInstance(ZDO zdo) => m_instances.GetValueOrDefault(zdo);
     public void Destroy(GameObject go)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.5
+
+- If a planned object survives deletion and FreshWorld can confirm the problem is confined to one zone or location group, maintenance skips that area for the rest of the run and continues elsewhere. Objects already removed stay removed. Check `freshworld status` for partial results. The next run checks the area again.
+- Path of Valheiman mirror totems keep their levels and captures while nearby terrain can still reset. `BlightProtection` now protects zones containing an Altar of the Pact linked to an active Blight.
+
 ## 1.2.4
 
 - Added `RunicVeinVegetation`, enabled by default. Path of Valheiman's ten natural runic ore deposits can now return when a fully reset zone generates again. Resource and location resets preserve existing deposits. Set the option to `false` to keep PoV's one-time placement.

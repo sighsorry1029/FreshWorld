@@ -4,6 +4,8 @@ FreshWorld protects PoV objectives. The manual `freshworld pov` command restores
 
 ## Protection
 
+FreshWorld keeps each placed mirror totem (`PoV_MirrorTotem`) and its stored level and capture record. The surrounding zone and terrain remain eligible for reset. This protection is automatic and also covers an empty totem.
+
 - `[Path of Valheiman] AltarProtection=true` protects `PT_WardenAltar` and `PT_PowerAltar` in their own zones.
 - `[Path of Valheiman] BlightProtection=true` enables the active-event rules below.
 - `[Path of Valheiman] DungeonProtection=true` protects Halls entrances, personal sessions, and saved dungeon runs as described below.
@@ -12,7 +14,7 @@ FreshWorld protects PoV objectives. The manual `freshworld pov` command restores
 
 All five protection options default to true, use ServerSync and host cfg hot reload, and apply on the next run. Other protection rules still apply when an option is disabled.
 - A valid `PT_CorruptionZone` with a nonempty `pt_blight_uid` and state 0 (running), 1 (ready), or 2 (summoned) identifies an active Blight.
-- Its `PT_BlightAltar` links through `pt_blight_uid`. Its `PT_RuneMonolith` links through `pt_blight_zone`. Borrowed natural objects qualify even without `pt_blight_own`.
+- Its `PT_BlightAltar` and each Altar of the Pact (`PT_BlightShrine`) link through `pt_blight_uid`. Each protects its own zone, even when the controller is in a different zone. Its `PT_RuneMonolith` links through `pt_blight_zone`. Borrowed natural objects qualify even without `pt_blight_own`.
 - Warden bosses link through `pt_blight_zone` and `pt_blight_warden=true`. This includes PoV's fallback boss prefab. Ordinary Blight mobs and azurite veins are not protected objectives. PoV can replenish its event veins.
 
 Only the objects' own zones are reserved, not the event's full circle. All reset stages, direct and recursive FreshWorld deletion, terrain restoration, and border repair use this policy. It works from saved ZDOs without loaded scenes, a Piece component, creator metadata, or an online player.

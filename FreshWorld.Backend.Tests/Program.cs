@@ -54,6 +54,8 @@ var tests = new (string Name, Action Body)[]
     ("an ungenerated managed owner does not block a selected generated neighbor's radius reset", UngeneratedOwnerFallback),
     ("successful zone groups never receive location fallback after regenerating", RegeneratedGroupNoFallback),
     ("failed zone groups abort rather than starting location fallback", FailedGroupNoFallback),
+    ("a residual unit is fenced across reset stages until the next run", ResidualExclusions),
+    ("a residual yields before the next zone and refuses a replaced lease", ResidualContinuation),
     ("resolved radii are reserved before zone deletion", MultiZoneResolvedRadius),
     ("changed location position or radius cannot expand the planned reset", MultiZoneChangedExtent),
     ("retained scope excludes newly skipped zones", RetainedScope),
@@ -932,6 +934,70 @@ static void FailedGroupNoFallback()
     var run = Run(options);
     True(!run.Success); True(run.Errors.Count > 0);
     True(!Fake.Calls.Contains("locations.create"));
+}
+
+static void ResidualExclusions()
+{
+    foreach (var grouped in new[] { false, true })
+    {
+        Fake.Reset();
+        Fake.AddZone(-8, location: null);
+        if (grouped) MultiZoneWorld();
+        else { Fake.AddZone(0); Fake.AddZone(4, location: null); }
+        Fake.AddZone(8, marker: true, location: "other"); // A normal protection skip remains eligible for both supplements.
+        ZoneSystem.instance.m_vegetation.Add(new("copper"));
+        Fake.ResidualZone = new(0, 0);
+        var options = MultiZoneOptions(mapped: grouped);
+        options.LocationIds = ["cave", "other"];
+        options.LocationSafeZones = options.VegetationSafeZones = 0;
+        var run = Run(options);
+        True(run.Success, string.Join(", ", run.Errors));
+        Sequence([-8, 4], Changed("zones"));
+        Equal(1, Fake.Calls.Count(x => x == "zones.residual:0"));
+        Sequence([8], Changed("locations"));
+        Sequence([8], Changed("vegetation"));
+        var unit = grouped ? Fake.Arguments["zones"].ZoneGroups![new(0, 0)] : new HashSet<Vector2s> { new(0, 0) };
+        True(run.Exclusions?.Contains("Completed zone resets: 2. Units skipped after deletion started: 1. Possibly changed zones: " + unit.Count + ".") == true);
+        foreach (var sector in unit)
+        {
+            True(GameWorld.IsGenerated(sector));
+            foreach (var stage in new[] { "zones", "vegetation", "locations" })
+            {
+                var args = Fake.Arguments[stage];
+                True(!args.CanResetTerrain!(sector));
+                True(!args.CanDeleteObject!(new ZDO { Zone = sector }));
+            }
+        }
+        True(ZoneSystem.instance.m_locationInstances[new(0, 0)].m_placed);
+        Fake.ResidualZone = null; Fake.Calls.Clear();
+        var next = Run(options);
+        True(next.Success && next.Exclusions == null);
+        Sequence([0], Changed("zones"));
+    }
+}
+
+static void ResidualContinuation()
+{
+    foreach (var interruption in new[] { "requester", "lease", "registry" })
+    {
+        Fake.Reset(); Fake.AddZone(0, location: null); Fake.AddZone(1, location: null);
+        Fake.ResidualZone = new(0, 0);
+        using var lease = MaintenanceGate.Acquire();
+        var completed = new List<bool>(); var errors = new List<Exception>(); bool authorized = true;
+        using var runner = new GuardedCoroutine(new MaintenancePipeline(new(), true, _ => { }, _ => { }).Run(),
+            () => authorized, errors.Add, completed.Add);
+        while (!Fake.Calls.Contains("zones.residual:0")) True(runner.MoveNext());
+        True(!Fake.Calls.Contains("zones.change:1"));
+        if (interruption == "lease") lease.Dispose();
+        if (interruption == "requester") authorized = false;
+        if (interruption == "registry") ZDOMan.instance = new();
+        using var replacement = interruption == "lease" ? MaintenanceGate.Acquire() : null;
+        Drain(runner);
+        Sequence([false], completed);
+        if (authorized) True(errors.Single().Message.Contains("host world or maintenance lease"));
+        True(!Fake.Calls.Contains("zones.change:1") && !Fake.Calls.Contains("locations.create"));
+        Equal(authorized ? 0 : 1, Fake.BorderRepairs);
+    }
 }
 static void MultiZoneResolvedRadius()
 {
@@ -2223,12 +2289,14 @@ static void PovStages()
     foreach (var zoneReset in new[] { true, false })
     {
         Fake.Reset();
-        for (var i = 0; i < 7; i++) Fake.AddZone(i, marker: !zoneReset);
+        for (var i = 0; i < 9; i++) Fake.AddZone(i, marker: !zoneReset);
         ZoneSystem.instance.m_vegetation.Add(new("copper"));
         AddPov("PT_WardenAltar", 0); AddPov("PT_PowerAltar", 1);
         var controller = AddPov("PT_CorruptionZone", 2, "active", "pt_blight_uid");
         AddPov("PT_BlightAltar", 3, "active", "pt_blight_uid"); AddPov("PT_RuneMonolith", 4, "active");
         AddPov("PT_AzuriteVein", 5, "orphan");
+        var shrine = AddPov("PT_BlightShrine", 7, "active", "pt_blight_uid");
+        var totem = AddPov("PoV_MirrorTotem", 8);
         Fake.OnStart = _ => controller.Ints["pt_blight_state".GetStableHashCode()] = 3;
         var options = new RunOptions { ZonesEnabled = zoneReset, ZoneSafeZones = 0, VegetationSafeZones = 0,
             LocationSafeZones = 0, AlwaysProtectedPrefabs = [], EpicLootProtectionEnabled = false };
@@ -2236,11 +2304,15 @@ static void PovStages()
         for (var i = 0; i < 5; i++) True(!Fake.Calls.Any(call => call.EndsWith("change:" + i)));
         True(Fake.Calls.Any(call => call.EndsWith("change:5")));
         True(Fake.Calls.Any(call => call.EndsWith("change:6")));
+        True(!Fake.Calls.Any(call => call.EndsWith("change:7")));
+        True(Fake.Calls.Any(call => call.EndsWith("change:8")));
         foreach (var args in Fake.Arguments.Values)
         {
             for (var i = 0; i < 5; i++) True(!args.CanResetTerrain!(new(i, 0)));
             True(args.CanResetTerrain!(new(6, 0)));
             True(args.AlwaysProtected!.IsProtectedObject(ZDOMan.instance.Objects.First(z => z.Prefab == "PT_BlightAltar")));
+            True(args.AlwaysProtected.IsProtectedObject(shrine) && !args.CanResetTerrain!(new(7, 0)));
+            True(args.RetainObject!(totem) && !args.AlwaysProtected.IsProtectedObject(totem) && args.CanResetTerrain!(new(8, 0)));
         }
     }
 }
@@ -2448,18 +2520,19 @@ static void AlwaysProtectedAfterSave()
     True(!Fake.Calls.Contains("zones.change:0"));
 }
 
-static (bool Success, List<Exception> Errors, List<string> Warnings) Run(RunOptions options, bool includeVegetation = true, int resetPercent = 100,
+static (bool Success, List<Exception> Errors, List<string> Warnings, string? Exclusions) Run(RunOptions options, bool includeVegetation = true, int resetPercent = 100,
     List<string>? logs = null)
 {
     using var lease = MaintenanceGate.Acquire();
     var completed = new List<bool>();
     var errors = new List<Exception>();
     var warnings = new List<string>();
-    using var runner = new GuardedCoroutine(new MaintenancePipeline(options, includeVegetation, message => logs?.Add(message), warnings.Add, resetPercent).Run(),
+    var pipeline = new MaintenancePipeline(options, includeVegetation, message => logs?.Add(message), warnings.Add, resetPercent);
+    using var runner = new GuardedCoroutine(pipeline.Run(),
         () => true, errors.Add, completed.Add);
     Drain(runner);
     Equal(1, completed.Count);
-    return (completed[0], errors, warnings);
+    return (completed[0], errors, warnings, pipeline.ExclusionSummary);
 }
 
 static GuardedCoroutine NewRunner(RunOptions options, List<bool> completed, bool advancePastSave = true, int resetPercent = 100)

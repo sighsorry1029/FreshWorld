@@ -357,6 +357,22 @@ internal static class Program
                 Assert(next.GetDue(At(7)) == null, "failed run not repeated");
                 Assert(next.Attempts.Single().Status == RunStatus.Failed && next.Attempts.Single().Message == "backend rejected", "failure reason retained");
             });
+            Test("partial completion consumes only its own automatic slot across restart", () =>
+            {
+                var store = Store();
+                const string summary = "3 zones excluded after deletion started.";
+                using (var s = FreshWorldScheduler.Open(Daily(true), store, "partial", At(0)))
+                {
+                    var run = Due(s, At(6));
+                    s.BeginRun(run, At(6));
+                    s.CompleteRun(run.Id, At(6), summary);
+                }
+                using var next = FreshWorldScheduler.Open(Daily(true), store, "partial", At(7));
+                var prior = next.Attempts.Single();
+                Assert(prior.Status == RunStatus.Completed && prior.Message == summary, "partial outcome survives reload");
+                Assert(next.GetDue(At(7)) == null && next.PendingRun == null, "partial slot was retried");
+                Assert(Due(next, At(18)).Slot == "17:35", "partial completion suppressed the next scheduled slot");
+            });
             Test("deadline crossed during active run remains queued", () =>
             {
                 using var s = FreshWorldScheduler.Open(Daily(), Store(), "14", At(0));

@@ -123,7 +123,9 @@ namespace FreshWorld.Core
             }
         }
 
-        public void CompleteRun(string runId, ScheduleClock now) => FinishRun(runId, now, RunStatus.Completed, "");
+        public void CompleteRun(string runId, ScheduleClock now) => CompleteRun(runId, now, null);
+        public void CompleteRun(string runId, ScheduleClock now, string? exclusionSummary) =>
+            FinishRun(runId, now, RunStatus.Completed, exclusionSummary ?? "");
         public void FailRun(string runId, ScheduleClock now, string reason) => FinishRun(runId, now, RunStatus.Failed, reason);
 
         /// <summary>Cancel only the matching unstarted manual request; scheduled work cannot be removed here.</summary>

@@ -150,6 +150,7 @@ internal static class Fake
     public static float? ResetGroundHeight;
     public static Action<Vector2s>? OnLocationPlaced;
     public static string? ThrowOnZone;
+    public static Vector2s? ResidualZone;
     public static string? ThrowOnStart;
     public static bool LoadOnPoke = true;
     public static bool HoldSave;
@@ -172,6 +173,7 @@ internal static class Fake
         TrustedMetadata.Clear();
         OnMetadataDiagnostics = null; MetadataDiagnosticSamples = 0; MetadataLoading = null; MetadataProgress = null;
         ResetGroundHeight = null; OnLocationPlaced = null;
+        ResidualZone = null;
         LoadOnPoke = true; HoldSave = false; IgnoreSave = false; SaveError = null;
         BorderRepairs = 0; LoadReleases = 0;
         ReleaseFailures = new();
@@ -398,8 +400,13 @@ namespace FreshWorld.Engine
         {
             OnMutationStarting();
             if (Fake.ThrowOnZone == Kind) throw new InvalidOperationException("injected reset failure");
-            Fake.Calls.Add($"zones.change:{zone.x}");
             var sectors = Args.ZoneGroups != null && Args.ZoneGroups.TryGetValue(zone, out var group) ? group : new HashSet<Vector2s> { zone };
+            if (Fake.ResidualZone == zone)
+            {
+                Fake.Calls.Add($"zones.residual:{zone.x}");
+                throw new ZoneResetResidualException(this, sectors, new InvalidOperationException("not queued"));
+            }
+            Fake.Calls.Add($"zones.change:{zone.x}");
             foreach (var sector in sectors)
             {
                 ZoneSystem.instance.m_generatedZones.Remove(sector);

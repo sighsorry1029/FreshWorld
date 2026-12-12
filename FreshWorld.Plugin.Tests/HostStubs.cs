@@ -217,7 +217,7 @@ namespace FreshWorld.Backend
     internal sealed class MaintenancePipeline
     {
         public static string? Exclusions;
-        public string? PlanningExclusionSummary => Exclusions;
+        public string? ExclusionSummary => Exclusions;
         internal sealed record Dispatch(RunOptions Options, bool IncludeVegetation, int ResetPercent);
         public static readonly List<Dispatch> Created = new();
         public static int Mutations;

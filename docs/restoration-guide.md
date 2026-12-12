@@ -18,7 +18,7 @@ Save and wait for completion
 -> Finish
 ~~~
 
-Disabled stages are skipped. A stage must finish before the next one starts, and a failure stops the remaining stages. When both resource groups have targets and the terrain radius is positive, FreshWorld yields two frames between them so the game can refresh terrain and collision data. There is no fixed delay in seconds or minutes between stages.
+Each enabled stage finishes before the next one starts. A fatal error stops the remaining stages. When both resource groups have targets and the terrain radius is positive, FreshWorld yields two frames between them so the game can refresh terrain and collision data.
 
 When a managed location exists, planning resolves every distinct location prefab type represented in the world before any reset. This includes unselected types because an unloaded custom prefab can report a smaller temporary radius. Prefabs are requested asynchronously and each temporary reference is released; this preflight does not request every possible dungeon room. Worlds with many location mods may take longer to plan. Each prefab has its own 30-second loading timeout, excluding game pauses. There is no overall planning time limit, so successive loads can continue beyond 180 seconds.
 
@@ -113,7 +113,7 @@ The zone stage considers **all previously generated zones**, not just zones curr
 
 Percentage selection uses only zones still marked as generated. Never-generated zones and already-reset zones that have not generated again are excluded from both the candidate count and the draw. A zone does not need to be loaded at the time of the run to qualify.
 
-With Zones=true, resource and ordinary single-zone location supplements use only zones protected by base markers in the initial plan that are still generated immediately before the supplemental operation. Other skipped zones do not expand this ordinary scope. Managed location groups use the separate rules below: a skipped zone group can still receive selected location restoration. A zone-stage failure stops all supplements. Successfully reset zones are excluded from location restoration for the rest of the run, even if they generate again before that stage.
+With Zones=true, resource and ordinary single-zone location supplements use only zones protected by base markers in the initial plan that are still generated immediately before the supplemental operation. A managed location group skipped by base protection can still receive selected location restoration. Zones excluded after a deletion failure stay excluded even with LocationSafeZones=0. Successfully reset zones are excluded from location restoration for the rest of the run, even if they generate again before that stage.
 
 With Zones=false, supplements consider all currently generated zones, then apply their own ID and protection filters. This scope is fixed and has no cfg selector.
 
@@ -137,9 +137,9 @@ For Fort4, keep LocationResetRadii = MWL_AshlandsFort4=40. With Zones=true, it u
 
 AutomaticResetPercent selects a connected zone group once, alongside ordinary zone candidates. A group qualifies if its zone reset or a selected location restoration is eligible. Its member sectors and locations share the same draw; a skipped zone group does not get another chance in the location stage. With Zones=false, each eligible managed location counts once at its generated anchor. Actual affected sector percentages can differ from the setting because one candidate can cover several sectors. The manual command still ignores this percentage. New multi-zone instances introduced after planning wait for a later run.
 
-Group deletion first captures the affected objects and linked children, then rechecks them before changing ownership or deleting anything. Unexpected protection, object changes, or pending loads stop the run. After deletion, unplanned or remaining objects still block regeneration; they are never force-deleted to make the check pass. Failures log the run, stage, location group and up to eight object details.
+FreshWorld checks planned objects and linked children before changing ownership or deleting anything. If a planned object survives outside the game's deletion queue, FreshWorld logs the affected zone and up to eight object IDs, prefab names or hashes, and deletion paths. If it can verify that the changes were confined to that zone or location group, it leaves the entire unit generated and continues elsewhere. Objects already removed may be missing. Later FreshWorld stages and terrain border repairs exclude those zones for the rest of the run. The next run evaluates them again. Use `freshworld status` to see the last run's partial result.
 
-Group deletion runs without yielding between members and finishes queued host-side deletions before allowing regeneration. Client deletion notifications retain their normal bounded sending. Large connected groups can take longer than the per-frame budget; logs report their sector counts. This is not a rollback: an exception after deletion starts leaves completed changes in place and stops later stages. A correct radius can cover old stacked pieces, but pieces outside the planned group or radius are not repaired automatically. Unselected locations without an explicit radius entry retain ordinary zone-reset behavior.
+Group deletion runs without yielding between members and finishes queued host-side deletions before allowing regeneration. Client deletion notifications use the normal queue. Large groups can take longer than the per-frame budget. An unknown object, a change in protection or ownership that prevents verification, or an error while releasing generation state stops the run. Completed changes remain. A correct radius can cover old stacked pieces. Pieces outside the planned group or radius remain. Unselected locations without an explicit radius entry retain ordinary zone-reset behavior.
 
 ## Protection: players, base markers, and stage boundaries
 

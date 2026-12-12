@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../FreshWorld/Engine/DungeonResetPlan.cs" Link="Production/DungeonResetPlan.cs" />
+    <Compile Include="../FreshWorld/Engine/ZoneResetResidualException.cs" Link="Production/ZoneResetResidualException.cs" />
     <Compile Include="../FreshWorld/Backend/MaintenanceSave.cs" Link="Production/MaintenanceSave.cs" />
     <Compile Include="../FreshWorld/Backend/TrackedOperations.cs" Link="Production/TrackedOperations.cs" />
     <Compile Include="../FreshWorld/Backend/MaintenancePipeline.cs" Link="Production/MaintenancePipeline.cs" />

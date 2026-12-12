@@ -18,7 +18,7 @@ internal static class Program
         try
         {
             Test("startup submits only declared plugin patches before a world loads", StartupPatchSelection);
-            Test("partial planning completion is reported without retrying the same occurrence", PlanningPartialCompletion);
+            Test("partial completion is reported after restart without retrying the same occurrence", PartialCompletion);
             Test("coordination admits idle hosts without a preceding run and rejects wrong identity and thread", CoordinationIdentity);
             Test("coordination lease validates ownership and duplicate release cannot unlock another lease", CoordinationOwnership);
             Test("manual reset and PoV repair share the external maintenance gate", CoordinationInternalWork);
@@ -484,17 +484,29 @@ internal static class Program
         Equal(1, MaintenancePipeline.Created.Count, "unpause and save completion release pending command");
     }
 
-    private static void PlanningPartialCompletion()
+    private static void PartialCompletion()
     {
         using var f = new Fixture();
-        MaintenancePipeline.Exclusions = "1 timed-out location prefab types, 2 instances and 18 sectors excluded for this run; eligible again on the next run.";
+        const string summary = "1 zone skipped after deletion started.";
+        MaintenancePipeline.Exclusions = summary;
         f.Run(); f.Tick(); f.Tick();
         HasReply(f.Request, "Partially completed");
-        True(f.Plugin.Logger.Messages.Any(message => message.StartsWith("WARN: Maintenance partially completed:")), "partial run warning");
+        HasReply(f.Request, summary);
+        True(f.Plugin.Logger.Messages.Any(message => message.StartsWith("WARN: Maintenance partially completed:") &&
+            message.Contains(summary)), "partial run warning");
         True(!f.Plugin.Logger.Messages.Any(message => message.StartsWith("INFO: Maintenance completed:")), "must not report a full completion");
-        Equal(RunStatus.Completed, f.Scheduler!.Attempts.Last().Status, "occurrence is consumed without an automatic retry");
+        var id = f.Scheduler!.Attempts.Single().Run.Id;
         var count = MaintenancePipeline.Created.Count;
-        f.Tick(); Equal(count, MaintenancePipeline.Created.Count, "partial run is not replayed immediately");
+        f.Plugin.StopSession();
+        MaintenancePipeline.Exclusions = null;
+        f.Tick();
+        var saved = f.Scheduler!.Attempts.Single();
+        Equal(RunStatus.Completed, saved.Status, "the existing journal status consumes this occurrence");
+        Equal(summary, saved.Message, "saved exclusion summary");
+        var observer = new CommandRequestContext(f.Net, f.Net.Uid);
+        f.Plugin.HandleCommand(FreshWorldCommandAction.Status, observer);
+        HasReply(observer, "Last run: Partially completed (" + id + "). " + summary);
+        Equal(count, MaintenancePipeline.Created.Count, "partial run is not replayed on restart");
     }
 
     private static void BackendLeaseWaits()

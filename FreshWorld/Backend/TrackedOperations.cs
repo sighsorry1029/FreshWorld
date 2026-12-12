@@ -42,9 +42,13 @@ internal sealed class OperationTracker
     private readonly double _frameBudgetMilliseconds;
     private readonly ZNet _worldNet;
     private readonly ZoneSystem _worldZones;
+    private readonly ZDOMan _worldObjects = ZDOMan.instance;
+    private readonly ZNetScene _worldScene = ZNetScene.instance;
     private readonly long _worldUid;
     private readonly int _loadTimeoutMilliseconds;
     private readonly Func<ZDO, bool>? _retainObject;
+    private readonly IDisposable? _lease = MaintenanceGate.CurrentLease;
+    private bool _yieldAfterResidual;
     public OperationResult Result { get; } = new();
 
     public OperationTracker(Func<Vector2s, bool>? canProcess, int maxZonesPerFrame, double frameBudgetMilliseconds,
@@ -84,8 +88,26 @@ internal sealed class OperationTracker
         if (errors != null) throw new AggregateException("Could not clean up temporary maintenance objects.", errors);
     }
     public bool IsSameWorld => ReferenceEquals(ZNet.instance, _worldNet) &&
-        ReferenceEquals(ZoneSystem.instance, _worldZones) && ZNet.World != null &&
+        ReferenceEquals(ZoneSystem.instance, _worldZones) && ReferenceEquals(ZDOMan.instance, _worldObjects) &&
+        ReferenceEquals(ZNetScene.instance, _worldScene) && ZNet.World != null &&
         ZNet.World.m_uid == _worldUid && _worldNet != null && _worldZones != null;
+
+    internal bool IsSameLease => ReferenceEquals(_lease, MaintenanceGate.CurrentLease);
+
+    private void RequireRecoverySession()
+    {
+        if (_lease == null || !IsSameLease || !IsSameWorld || !_worldNet.IsServer() || _worldNet.HaveStopped ||
+            ZDOMan.instance == null || ZNetScene.instance == null || WorldGenerator.instance == null)
+            throw new InvalidOperationException("Cannot continue after a zone deletion failure: the host world or maintenance lease changed.");
+    }
+
+    internal void SkipResidual()
+    {
+        RequireRecoverySession();
+        // Give the guarded runner a boundary to check cancellation and manual requester authority,
+        // even when more zones fit in this frame's budget or the failed unit was last.
+        _yieldAfterResidual = true;
+    }
 
     public void Selected(Vector2s[] zones) => Result.SelectedZones.UnionWith(zones);
 
@@ -160,9 +182,14 @@ internal sealed class OperationTracker
                 attempts = 0;
             }
             // Keep zone resets fast, while bounding batches. A single zone's generation is indivisible.
-            if (attempts >= _maxZonesPerFrame || frame.Elapsed.TotalMilliseconds >= _frameBudgetMilliseconds)
+            if (_yieldAfterResidual || attempts >= _maxZonesPerFrame || frame.Elapsed.TotalMilliseconds >= _frameBudgetMilliseconds)
             {
                 yield return null;
+                if (_yieldAfterResidual)
+                {
+                    RequireRecoverySession();
+                    _yieldAfterResidual = false;
+                }
                 frame.Restart();
                 attempts = 0;
             }
@@ -202,13 +229,16 @@ internal sealed class TrackedResetZones : ResetZones, ITrackedOperation
     private readonly OperationTracker _tracker;
     private bool _endAttempted;
     private bool _mutationAttempted;
+    private readonly Action<ZoneResetResidualException>? _excludeResidual;
     public OperationResult Result => _tracker.Result;
 
     public TrackedResetZones(Action<string> log, OperationParameters args,
         HashSet<Vector2s>? candidates = null, Func<Vector2s, bool>? canProcess = null,
         int maxZonesPerFrame = 64,
-        double frameBudgetMilliseconds = 8, Action<string>? warn = null) : base(log, args, candidates)
+        double frameBudgetMilliseconds = 8, Action<string>? warn = null,
+        Action<ZoneResetResidualException>? excludeResidual = null) : base(log, args, candidates)
     {
+        _excludeResidual = excludeResidual;
         _tracker = new OperationTracker(canProcess, maxZonesPerFrame, frameBudgetMilliseconds, warn, retainObject: args.RetainObject);
     }
 
@@ -231,6 +261,13 @@ internal sealed class TrackedResetZones : ResetZones, ITrackedOperation
         bool success;
         try { success = base.ExecuteZone(zone); }
         catch (DungeonResetBlockedException reason) { _tracker.SkipDungeon(zone, reason); return true; }
+        catch (ZoneResetResidualException residual) when (ReferenceEquals(residual.Owner, this) && _excludeResidual != null)
+        {
+            // Fence the damaged unit before cleanup can apply border edits, even on cancellation.
+            _excludeResidual(residual);
+            _tracker.SkipResidual();
+            return true;
+        }
         if (success)
         {
             if (Args.ZoneGroups != null && Args.ZoneGroups.TryGetValue(zone, out var group))
@@ -256,7 +293,7 @@ internal sealed class TrackedResetZones : ResetZones, ITrackedOperation
         try
         {
             // Complete border repair after a partial abort, only in the world we actually changed.
-            if (!_endAttempted && _mutationAttempted && _tracker.IsSameWorld)
+            if (!_endAttempted && _mutationAttempted && _tracker.IsSameWorld && _tracker.IsSameLease)
             {
                 _endAttempted = true;
                 base.OnEnd();

@@ -110,7 +110,11 @@ internal static class GameWorld
         var remaining = objects.Where(zdo => plan?.IsRetained(zdo) != true).Select(zdo => zdo.m_uid).Distinct().ToArray();
         // Validate the complete snapshot before native callbacks can run or pool ZDO objects.
         if (remaining.Any(id => !pending.Contains(id) || (plan != null && !plan.Contains(id))))
-            throw new InvalidOperationException("A location zone group still contains objects that were not scheduled for deletion; regeneration was not enabled.");
+        {
+            var error = new InvalidOperationException("Objects remain outside the native deletion queue; regeneration was not enabled.");
+            plan?.RecordQueueFailure(error, remaining, pending);
+            throw error;
+        }
         foreach (var id in remaining)
         {
             // A prior native callback may move or protect a later object in this snapshot.
@@ -158,6 +162,18 @@ internal static class GameWorld
         private readonly Func<ZDO, bool>? retain;
         private readonly HashSet<ZDO> additional;
         private readonly Func<ZDO, bool>? selection;
+        private readonly ZDOMan manager = ZDOMan.instance;
+        private readonly ZoneSystem world = ZoneSystem.instance;
+        private readonly ZNetScene scene = ZNetScene.instance;
+        private readonly ZNet network = ZNet.instance;
+        private readonly long worldUid = ZNet.instance?.GetWorldUID() ?? 0;
+        private readonly long sessionId = ZDOMan.GetSessionID();
+        private HashSet<ZDOID> pendingAtCapture = null!;
+        private Dictionary<Vector2s, ZoneSystem.LocationInstance>? locationsAtCapture;
+        private bool allGeneratedAtCapture = true;
+        private Exception? queueFailure;
+        private ZDOID[] missing = Array.Empty<ZDOID>();
+        private HashSet<ZDOID>? queueAtFailure;
         private readonly DateTime plannedUtc = DateTime.UtcNow;
         private DateTime executionUtc;
         internal string Stage { get; private set; } = "Plan";
@@ -171,9 +187,17 @@ internal static class GameWorld
 
         internal void Capture()
         {
-            var pending = new HashSet<ZDOID>(PendingDestruction(ZDOMan.instance));
+            var pending = pendingAtCapture = new HashSet<ZDOID>(PendingDestruction(manager));
             foreach (var zone in zones)
+            {
+                if (selection == null)
+                {
+                    allGeneratedAtCapture &= IsGenerated(zone);
+                    if (world.m_locationInstances.TryGetValue(zone, out var location))
+                        (locationsAtCapture ??= new())[zone] = location;
+                }
                 foreach (var zdo in GetZDOs(zone)) Capture(zdo, pending);
+            }
             foreach (var zdo in additional) Capture(zdo, pending);
             Validate();
         }
@@ -224,10 +248,12 @@ internal static class GameWorld
         {
             Stage = "Delete";
             executionUtc = DateTime.UtcNow;
-            bool WithinPlan(ZDO zdo) => InScope(zdo) && Matches(zdo) && !IsRetained(zdo) && retain?.Invoke(zdo) != true;
+            bool WithinPlan(ZDO zdo) => entries.TryGetValue(zdo.m_uid, out var entry) && !entry.Retained &&
+                entry.Matches(zdo) && InScope(zdo) && !MustRetain(zdo);
             void Deleting(ZDO zdo, string path)
             {
-                if (!WithinPlan(zdo) || ProtectionReason(zdo) != null)
+                // RemoveZDO already checked both predicates immediately before the ownership callback.
+                if (path != "SetOwner" && (!WithinPlan(zdo) || ProtectionReason(zdo) != null))
                     throw new InvalidOperationException("A planned object changed during location zone group deletion.");
                 entries[zdo.m_uid].DeletePath = path;
             }
@@ -245,46 +271,139 @@ internal static class GameWorld
 
         private string? ProtectionReason(ZDO zdo) => DeletionProtectionReason(zdo, epicLoot, bounties, absolute);
 
-        internal void ReportFailure(Action<string> warn, string runId, Vector2s anchor, Exception error)
+        // Keep the exact failing IDs and pending snapshot. Reporting must not pick up intentionally
+        // retained objects or inspect mutable/poolable ZDOs to reconstruct a missing object's identity.
+        internal void RecordQueueFailure(Exception error, ZDOID[] remaining, HashSet<ZDOID> pending)
+        {
+            queueFailure = error;
+            queueAtFailure = pending;
+            missing = remaining.Where(id => !pending.Contains(id) || !Contains(id)).ToArray();
+        }
+
+        internal bool CanIsolate(Exception error, HashSet<Vector2s> surface)
+        {
+            if (!ReferenceEquals(error, queueFailure) || selection != null || additional.Count != 0 ||
+                !allGeneratedAtCapture || !zones.SetEquals(surface) ||
+                network == null || !ReferenceEquals(network, ZNet.instance) || !network.IsServer() || network.HaveStopped ||
+                network.GetWorldUID() != worldUid || ZDOMan.GetSessionID() != sessionId ||
+                !ReferenceEquals(manager, ZDOMan.instance) || !ReferenceEquals(world, ZoneSystem.instance) ||
+                !ReferenceEquals(scene, ZNetScene.instance)) return false;
+
+            // Run only after a queue failure. An unknown side effect, a new load, or a changed
+            // generation/placement record prevents treating this as a local skip.
+            var pending = new HashSet<ZDOID>(PendingDestruction(manager));
+            if (!pending.SetEquals(queueAtFailure!) || !pendingAtCapture.IsSubsetOf(pending) ||
+                pending.Any(id => !pendingAtCapture.Contains(id) && !Contains(id))) return false;
+            foreach (var zone in zones)
+            {
+                if (!IsGenerated(zone) || HasPendingZoneLoad(zone) || (TryGetRoot(zone, out _) && !world.IsZoneLoaded(zone))) return false;
+                var hasLocation = world.m_locationInstances.TryGetValue(zone, out var current);
+                if (locationsAtCapture != null && locationsAtCapture.TryGetValue(zone, out var original))
+                {
+                    if (!hasLocation || current.m_placed != original.m_placed || !current.m_position.Equals(original.m_position) ||
+                        !ReferenceEquals(current.m_location, original.m_location)) return false;
+                }
+                else if (hasLocation) return false;
+                if (GetZDOs(zone).Any(zdo => !Matches(zdo))) return false;
+            }
+            var objects = ObjectsById(manager);
+            foreach (var entry in entries.Values)
+            {
+                if (!zones.Contains(ZoneSystem.GetZone(entry.Position)) ||
+                    (entry.Spawned != ZDOID.None && !Contains(entry.Spawned))) return false;
+                var live = objects.TryGetValue(entry.Id, out var zdo) && zdo.IsValid();
+                if (!live && entry.Object.IsValid()) return false;
+                if (entry.Retained)
+                {
+                    if (!live || pending.Contains(entry.Id) || !IsRetained(zdo!) || ProtectionReason(zdo!) != null) return false;
+                }
+                else
+                {
+                    if (entry.DeletePath is not ("ZDOMan.DestroyZDO" or "ZNetScene.Destroy") ||
+                        (live && (!entry.Matches(zdo!) || !zdo!.IsOwner() || MustRetain(zdo) || ProtectionReason(zdo) != null))) return false;
+                    if (live && SceneInstances(scene).TryGetValue(zdo!, out var view) && view != null &&
+                        !IsNativeDestroyTarget(zdo!, view)) return false;
+                }
+            }
+            return missing.All(id => entries.TryGetValue(id, out var entry) && !entry.Retained &&
+                !pending.Contains(id) && objects.TryGetValue(id, out var zdo) && zdo.IsValid() && entry.Matches(zdo));
+        }
+
+        internal bool ReportFailure(Action<string> warn, string runId, Vector2s anchor, bool grouped, Exception error)
         {
             try
             {
                 const int limit = 8;
-                warn($"Location group stopped: runId={runId}; phase={Stage}; anchor={anchor}; error={error.Message}");
-                var manager = ObjectsById(ZDOMan.instance);
+                if (ReferenceEquals(error, queueFailure))
+                {
+                    warn($"Zone reset residue: runId={runId}; phase={Stage}; unit={(grouped ? "group" : "single")}; anchor={anchor}; " +
+                        $"sectors=[{string.Join(",", zones)}]; residual={missing.Length}; mutation=possible; generationReleased=false");
+                    foreach (var id in missing.Take(limit))
+                    {
+                        if (!entries.TryGetValue(id, out var entry))
+                        {
+                            warn($"Zone reset object: id={id}; planned=false; pendingNow={queueAtFailure!.Contains(id)}");
+                            continue;
+                        }
+                        var name = "unknown";
+                        try { name = scene.GetPrefab(entry.Prefab)?.name ?? name; }
+                        catch { /* The planned prefab hash remains available. */ }
+                        var localOwner = "unknown";
+                        var sceneTarget = "unknown";
+                        try
+                        {
+                            if (ReferenceEquals(manager, ZDOMan.instance) && ReferenceEquals(scene, ZNetScene.instance) &&
+                                ObjectsById(manager).TryGetValue(id, out var live) && live.IsValid() && entry.Matches(live))
+                            {
+                                localOwner = live.IsOwner() ? "true" : "false";
+                                sceneTarget = SceneInstances(scene).TryGetValue(live, out var mapped) && mapped != null
+                                    ? (IsNativeDestroyTarget(live, mapped) ? "matches" : "mismatch") : "absent";
+                            }
+                        }
+                        catch { /* Still report the original ID and plan data if live inspection fails. */ }
+                        warn($"Zone reset object: id={id}; prefab={name}; hash={entry.Prefab}; plannedPosition={entry.Position}; " +
+                            $"zone={ZoneSystem.GetZone(entry.Position)}; retainedAtPlan={entry.Retained}; pendingBefore={entry.PendingBefore}; " +
+                            $"pendingNow={queueAtFailure!.Contains(id).ToString().ToLowerInvariant()}; deletePath={entry.DeletePath}; localOwnerNow={localOwner}; sceneTargetNow={sceneTarget}");
+                    }
+                    if (missing.Length > limit) warn($"Zone reset diagnostics: {missing.Length - limit} additional objects omitted.");
+                    return true;
+                }
+                var label = grouped ? "Location group" : "Zone";
+                warn($"{label} stopped: runId={runId}; phase={Stage}; anchor={anchor}; error={error.Message}");
+                var managerObjects = ObjectsById(ZDOMan.instance);
                 var pending = new HashSet<ZDOID>(PendingDestruction(ZDOMan.instance));
                 var current = new Dictionary<ZDOID, ZDO>();
                 foreach (var zdo in zones.SelectMany(GetZDOs)) current[zdo.m_uid] = zdo;
                 foreach (var entry in entries.Values)
-                    if (manager.TryGetValue(entry.Id, out var zdo)) current[entry.Id] = zdo;
+                    if (managerObjects.TryGetValue(entry.Id, out var zdo)) current[entry.Id] = zdo;
                 var locations = zones.Where(zone => ZoneSystem.instance.m_locationInstances.ContainsKey(zone)).Take(limit)
                     .Select(zone => ZoneSystem.instance.m_locationInstances[zone].m_location)
                     .Select(location => location != null && NativePlacement.IsValidLocationPrefab(location) ? location.m_prefab.name : "unknown");
-                warn($"Location group state: locations={string.Join(",", locations)}; " +
+                warn($"{label} state: locations={string.Join(",", locations)}; " +
                     $"sectors={zones.Count} [{string.Join(",", zones.Take(16))}]; omittedSectors={Math.Max(0, zones.Count - 16)}; plannedUtc={plannedUtc:O}; executionUtc={(executionUtc == default ? "not-started" : executionUtc.ToString("O"))}; " +
-                    $"planned={entries.Count}; residual={current.Count}; plannedAbsentOrInvalid={entries.Keys.Count(id => !manager.TryGetValue(id, out var item) || !item.IsValid())}; detailLimit={limit}");
-                var suspects = current.Where(pair => !entries.TryGetValue(pair.Key, out var entry) || !entry.Matches(pair.Value) ||
-                    ProtectionReason(pair.Value) != null || !pending.Contains(pair.Key)).ToArray();
-                var shown = suspects.Length > 0 ? suspects : current.ToArray();
+                    $"planned={entries.Count}; residual={current.Count}; plannedAbsentOrInvalid={entries.Keys.Count(id => !managerObjects.TryGetValue(id, out var item) || !item.IsValid())}; detailLimit={limit}");
+                var shown = current.Where(pair => !entries.TryGetValue(pair.Key, out var entry) || !entry.Matches(pair.Value) ||
+                     ProtectionReason(pair.Value) != null || (!IsRetained(pair.Value) && !pending.Contains(pair.Key))).ToArray();
                 foreach (var pair in shown.Take(limit))
                 {
                     var zdo = pair.Value;
                     entries.TryGetValue(pair.Key, out var entry);
                     var hash = zdo.GetPrefab();
                     var name = ZNetScene.instance.GetPrefab(hash)?.name ?? "unknown";
-                    var inDictionary = manager.TryGetValue(pair.Key, out var resolved) && ReferenceEquals(resolved, zdo);
+                    var inDictionary = managerObjects.TryGetValue(pair.Key, out var resolved) && ReferenceEquals(resolved, zdo);
                     var inScene = SceneInstances(ZNetScene.instance).TryGetValue(zdo, out var view) && view != null;
                     var protection = ProtectionReason(zdo);
                     var exclusion = entry == null ? "unplanned" : !entry.Matches(zdo) ? "changed" : protection != null ? "protected" :
                         !pending.Contains(pair.Key) ? "not-queued" : "queued-native-deletion";
-                    warn($"Location group object: id={pair.Key}; prefab={name}; hash={hash}; position={zdo.GetPosition()}; zone={ZoneSystem.GetZone(zdo.GetPosition())}; " +
+                    warn($"{label} object: id={pair.Key}; prefab={name}; hash={hash}; position={zdo.GetPosition()}; zone={ZoneSystem.GetZone(zdo.GetPosition())}; " +
                         $"valid={zdo.IsValid()}; dictionary={inDictionary}; scene={inScene}; planned={entry != null}; inScope={zones.Contains(ZoneSystem.GetZone(zdo.GetPosition()))}; protection={protection ?? "none"}; exclusion={exclusion}; " +
                         $"spawned={zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.Spawned)}; deletePath={entry?.DeletePath ?? "not-planned"}; " +
                         $"pendingBefore={entry?.PendingBefore.ToString() ?? "unknown"}; pendingNow={pending.Contains(pair.Key)}; newSincePlan={entry == null}");
                 }
-                if (shown.Length > limit) warn($"Location group diagnostics: {shown.Length - limit} additional objects omitted.");
+                if (shown.Length > limit) warn($"{label} diagnostics: {shown.Length - limit} additional objects omitted.");
+                return true;
             }
-            catch { /* Diagnostics must never replace the original failure or unblock regeneration. */ }
+            catch { return false; /* Diagnostics must never replace the original failure or unblock regeneration. */ }
         }
     }
 
@@ -347,6 +466,13 @@ internal static class GameWorld
             DeletionProtectionReason(zdo, protectEpicLoot, protectEpicLootBounties, alwaysProtected) != null) return;
         if (visited != null && !visited.Add(zdo.m_uid)) return;
         var manager = ZDOMan.instance;
+        if (deleting != null)
+        {
+            deleting(zdo, "SetOwner");
+            if (SceneInstances(ZNetScene.instance).TryGetValue(zdo, out var mapped) && mapped != null &&
+                !IsNativeDestroyTarget(zdo, mapped))
+                throw new InvalidOperationException($"Scene view for planned ZDO {zdo.m_uid} has a different native destruction target.");
+        }
         zdo.SetOwner(ZDOMan.GetSessionID());
         var spawned = zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.Spawned);
         if (spawned != ZDOID.None && ObjectsById(manager).TryGetValue(spawned, out var child) && child != zdo)
@@ -360,6 +486,8 @@ internal static class GameWorld
         if (SceneInstances(scene).TryGetValue(zdo, out var view) && view != null)
         {
             deleting?.Invoke(zdo, "ZNetScene.Destroy");
+            if (deleting != null && !IsNativeDestroyTarget(zdo, view))
+                throw new InvalidOperationException($"Scene view for planned ZDO {zdo.m_uid} changed before native destruction.");
             scene.Destroy(view.gameObject);
         }
         else
@@ -367,6 +495,14 @@ internal static class GameWorld
             deleting?.Invoke(zdo, "ZDOMan.DestroyZDO");
             manager.DestroyZDO(zdo);
         }
+    }
+
+    // ZNetScene.Destroy(GameObject) gets the first ZNetView on that GameObject.
+    // The instance dictionary alone cannot identify the native target in the presence of extra views.
+    private static bool IsNativeDestroyTarget(ZDO zdo, ZNetView mapped)
+    {
+        var actual = mapped.gameObject.GetComponent<ZNetView>();
+        return actual != null && ReferenceEquals(actual, mapped) && ReferenceEquals(actual.GetZDO(), zdo);
     }
 
     private static string? DeletionProtectionReason(ZDO zdo, bool protectEpicLoot, bool protectEpicLootBounties,
