@@ -261,6 +261,7 @@ public class ZoneSystem
     public List<ZoneLocation> m_locations = new();
     public GameObject m_locationProxyPrefab = new() { name = "LocationProxy" };
     public int Pokes;
+    public Action<Vector2s>? OnPoke;
     public class ZoneLocation { public LocationPrefab m_prefab = new(); }
     public class LocationPrefab
     {
@@ -284,6 +285,7 @@ public class ZoneSystem
     private bool PokeLocalZone(Vector2s zone)
     {
         Pokes++;
+        OnPoke?.Invoke(zone);
         if (!m_zones.ContainsKey(zone)) m_zones[zone] = new();
         _loaded.Add(zone);
         return true;
@@ -337,6 +339,12 @@ public class Minimap
 }
 public class Heightmap
 {
+    [Flags]
+    public enum Biome
+    {
+        None = 0, Meadows = 1, Swamp = 2, Mountain = 4, BlackForest = 8,
+        Plains = 16, AshLands = 32, DeepNorth = 64, Ocean = 256, Mistlands = 512
+    }
     private static readonly List<Heightmap> s_heightmaps = new();
     private object? m_buildData = new();
     public int Pokes;

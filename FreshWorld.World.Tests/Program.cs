@@ -37,6 +37,20 @@ var tests = new (string Name, Action Body)[]
     ("PoV treasure protection tracks dispensing and retains observations only for this run", PovTreasure),
     ("PoV Halls repair preserves entrance identity metadata and existing sessions", PovGateRepair),
     ("PoV handles seated gates while FreshWorld still restores a missing altar", PovSeatedGateRepair),
+    ("PoV Halls repairs two generated sites remotely, skips five unexplored sites and is repeatable", HallsRemoteRepair),
+    ("PoV Halls recovers a missing world key without moving an existing gate", HallsMissingKey),
+    ("PoV Halls refuses legacy fallback when modern prefabs are missing", HallsMissingPrefabs),
+    ("PoV Halls reports conflicting live entrances without rewriting either store", HallsConflictingGates),
+    ("PoV Halls rejects ambiguous records, ungenerated ground and unavailable placement APIs", HallsRejected),
+    ("PoV Halls searches past blocked ground and replaces a stale coordinate record", HallsExpandedRepair),
+    ("PoV Halls cannot load an ungenerated candidate even when the planned site is generated", HallsUnexploredNeighbor),
+    ("PoV Halls skips retired or deferred sites even with a surviving record", HallsRetired),
+    ("PoV Halls respects inactive wards, player builds, tombstones and configured protection", HallsProtected),
+    ("PoV Halls keeps the whole seat on generated terrain and reuses existing loads", HallsFootprint),
+    ("PoV Halls sweeps generated land if ordinary PoV samples yield no candidate", HallsSweep),
+    ("PoV Halls reports blocked sites and incomplete seats without duplicate attempts", HallsPlacementFailure),
+    ("PoV Halls rechecks the site and gate after save and terrain callbacks", HallsRaces),
+    ("PoV Halls releases its temporary loads on cancellation", HallsCancel),
     ("PoV Halls repair refuses incomplete duplicate conflicting or unplaced records", PovGateInvalid),
     ("PoV Halls repair rechecks identity and metadata after saving and placement hooks", PovGateRaces),
     ("PoV Halls metadata failure removes only the newly created entrance", PovGateFailure),
@@ -153,6 +167,7 @@ static void Reset()
     WorldGenerator.instance = new(); DungeonDB.instance = new();
     ZNet.m_loadError = false; ZNet.WorldSaveStarted = null; Application.Reset(); Time.timeScale = 1;
     BepInEx.Bootstrap.Chainloader.PluginInfos.Clear(); PassiveTree.WorldKeys.Records.Clear(); PassiveTree.WorldKeys.Synced = true;
+    HallsPlacementApi.Current = null;
     PassiveTree.Encounters.HallMaps.HallMapRun.Runs.Clear(); PassiveTree.Encounters.HallMaps.HallMapRun.Reads = 0;
     PassiveTree.Encounters.Halls.HallsRun.Runs.Clear();
     UnityEngine.Object.ResetDestroyCallbacks();
@@ -1368,20 +1383,26 @@ static void PreparePov(params string[] records)
 {
     BepInEx.Bootstrap.Chainloader.PluginInfos["treextr.pathofvalheiman"] = new();
     PassiveTree.WorldKeys.Records.AddRange(records);
-    foreach (var name in new[] { "PT_WardenAltar", "PT_PowerAltar", "PoV_HallsGate" })
+    RegisterPovPrefabs("PT_WardenAltar", "PT_PowerAltar", "PoV_HallsGate");
+}
+
+static void RegisterPovPrefabs(params string[] names)
+{
+    foreach (var name in names)
     {
         var prefab = new GameObject(); prefab.AddComponent(new ZNetView(new ZDO(0, name, new())));
         ZNetScene.instance.RegisterPrefab(name, prefab);
     }
 }
 
-static (PathOfValheimRepair? Repair, Exception? Error) RepairPov(Action<int>? onYield = null, Action? authority = null)
+static (PathOfValheimRepair? Repair, Exception? Error) RepairPov(Action<int>? onYield = null, Action? authority = null,
+    IEnumerable<string>? protectedPrefabs = null)
 {
     PathOfValheimRepair? repair = null; Exception? failure = null;
     using var lease = MaintenanceGate.Acquire();
     try
     {
-        repair = new PathOfValheimRepair(authority ?? (() => { }), _ => { });
+        repair = new PathOfValheimRepair(authority ?? (() => { }), _ => { }, protectedPrefabs);
         using var run = new GuardedCoroutine(repair.Run(), () => true, e => failure = e, _ => { });
         var ticks = 0;
         while (run.MoveNext())
@@ -1444,6 +1465,277 @@ static void PovSeatedGateRepair()
     Equal("PT_PowerAltar".GetStableHashCode(), ZDOMan.instance.Created.Single().GetPrefab());
     True(repair!.Summary.Contains("restored=1, existing=0, skipped=1"));
     True(survivor.Valid && survivor.Owner == 0 && keys.SequenceEqual(PassiveTree.WorldKeys.Records));
+}
+
+static HallsPlacementStub PrepareHalls(string sites = "7_6_8_2", params string[] extra)
+{
+    PreparePov(["pov_hallssites " + sites, "pov_hallsplace 1", .. extra]);
+    RegisterPovPrefabs("PoV_HallsPad", "PoV_HallsPadEdge");
+    ZNet.instance.Dedicated = true;
+    return HallsPlacementApi.Current = new HallsPlacementStub();
+}
+
+static void GenerateHallsArea(int x = 7, int z = 6)
+{
+    var site = new Vector2s(x, z);
+    ZoneSystem.instance.AddGenerated(site);
+    ZoneSystem.instance.AddGenerated(new(x + 1, z));
+    ZoneSystem.instance.m_locationInstances[site] = new ZoneSystem.LocationInstance
+    {
+        m_placed = true, m_location = new(), m_position = ZoneSystem.GetZonePos(site)
+    };
+}
+
+static PathOfValheimRepair RunHalls(params string[] protectedPrefabs)
+{
+    var (repair, error) = RepairPov(protectedPrefabs: protectedPrefabs);
+    if (error != null) throw error;
+    True(!GameWorld.HasPendingZoneCleanup);
+    return repair!;
+}
+
+static void HallsRemoteRepair()
+{
+    var api = PrepareHalls("7_6_8_2.7_33_2_2.-25_-4_4_2.39_-24_16_2.-59_74_512_2.-30_-133_32_2.0_128_64_0");
+    GenerateHallsArea(); GenerateHallsArea(7, 33);
+    var session = PovObject(1, "PoV_HallMapSession", 20);
+    session.Strings[123] = "progress";
+    var protection = PovProtection();
+    True(protection.CanResetZone(new(7, 6)) && protection.CanResetZone(new(7, 33)));
+    var poked = new List<Vector2s>();
+    ZoneSystem.instance.OnPoke = poked.Add;
+    var repair = RunHalls();
+    True(!repair.HasFailures && repair.Summary.Contains("restored=2") && repair.Summary.Contains("unexplored=5"));
+    True(repair.HallsReport.Contains("7_6") && repair.HallsReport.Contains("BlackForest") &&
+        repair.HallsReport.Contains("7_33") && repair.HallsReport.Contains("Swamp") && repair.HallsReport.Contains("0_128"));
+    True(poked.Count > 0 && poked.All(GameWorld.IsGenerated));
+    Equal(0, ZNet.instance.Peers.Count); Equal(1, ZNet.instance.SaveCalls);
+    Equal(2, api.Spawns); Equal(2, api.KeyWrites);
+    var gates = GameWorld.AllZDOs().Where(z => z.GetPrefab() == "PoV_HallsGate".GetStableHashCode()).ToArray();
+    Equal(2, gates.Length);
+    foreach (var (site, theme) in new[] { ("7_6", 1), ("7_33", 2) })
+    {
+        var gate = gates.Single(z => z.GetString("h.gsite".GetStableHashCode()) == site);
+        Equal(theme, gate.GetInt("h.gtheme".GetStableHashCode()));
+        var at = gate.GetPosition();
+        True(!protection.CanResetZone(ZoneSystem.GetZone(at)));
+        True(PassiveTree.WorldKeys.Records.Contains($"pov_hallsgate_{site} {Math.Round(at.x)}_{Math.Round(at.z)}_37"));
+    }
+    var before = PassiveTree.WorldKeys.Records.ToArray();
+    var again = RunHalls();
+    True(again.Summary.Contains("restored=0, existing=2"));
+    Equal(1, ZNet.instance.SaveCalls); Equal(2, api.Spawns); Equal(2, api.KeyWrites);
+    True(before.SequenceEqual(PassiveTree.WorldKeys.Records));
+    True(session.Valid && session.Owner == 0 && session.Strings[123] == "progress");
+    True(!GameWorld.IsGenerated(new(-25, -4)) && !GameWorld.IsGenerated(new(0, 128)));
+}
+
+static void HallsMissingKey()
+{
+    var api = PrepareHalls("-10_3_8_2");
+    GenerateHallsArea(-10, 3);
+    var gate = api.AddEntrance(new(-10, 3), Heightmap.Biome.BlackForest, new(-575.6f, 77, 192.3f), 75);
+    var repair = RunHalls();
+    True(repair.Summary.Contains("records=1"));
+    Equal(1, ZNet.instance.SaveCalls); Equal(0, api.Spawns); Equal(1, api.KeyWrites);
+    True(PassiveTree.WorldKeys.Records.Contains("pov_hallsgate_m10_3 -576_192_75"));
+    True(gate.Valid && gate.Owner == 0 && gate.GetPosition().x == -575.6f);
+    RunHalls();
+    Equal(1, ZNet.instance.SaveCalls); Equal(1, api.KeyWrites);
+}
+
+static void HallsMissingPrefabs()
+{
+    PreparePov("pov_hallsplace 1", "pov_hallssites 7_6_8_2", "pov_hallsgate_7_6 512_384_37");
+    GenerateHallsArea();
+    var result = RunHalls();
+    True(result.HasFailures && result.HallsReport.Contains("unavailable"));
+    Equal(0, ZNet.instance.SaveCalls);
+    Equal(0, ZDOMan.instance.Created.Count);
+    Equal(0, ZoneSystem.instance.Pokes);
+}
+
+static void HallsConflictingGates()
+{
+    foreach (var duplicate in new[] { true, false })
+    {
+        Reset();
+        var api = PrepareHalls("7_6_8_2", "pov_hallsgate_7_6 512_384_37");
+        GenerateHallsArea();
+        var moved = api.AddEntrance(new(7, 6), Heightmap.Biome.BlackForest, new(575, 77, 384));
+        if (duplicate) api.AddEntrance(new(7, 6), Heightmap.Biome.BlackForest, new(512, 77, 384));
+        var result = RunHalls();
+        True(result.HasFailures && result.HallsReport.Contains("7_6") && moved.Valid);
+        Equal(0, ZNet.instance.SaveCalls); Equal(0, api.KeyWrites); Equal(0, api.Spawns);
+    }
+}
+
+static void HallsRejected()
+{
+    foreach (var change in new Action[] {
+        () => PassiveTree.WorldKeys.Records.Remove("pov_hallsplace 1"),
+        () => PassiveTree.WorldKeys.Records[0] += ".7_6_2_1",
+        () => PassiveTree.WorldKeys.Records.Add("pov_hallsgate_7_6 corrupt"),
+        () => ZoneSystem.instance = new(),
+        () => { ZoneSystem.instance = new(); ZoneSystem.instance.AddGenerated(new(8, 6)); }
+    })
+    {
+        Reset(); var api = PrepareHalls(); GenerateHallsArea(); change();
+        RunHalls();
+        Equal(0, ZNet.instance.SaveCalls); Equal(0, ZoneSystem.instance.Pokes);
+        Equal(0, api.Spawns); Equal(0, api.KeyWrites);
+    }
+    Reset(); PrepareHalls("7_6_8_2", "pov_power_at_256_0"); GenerateHallsArea();
+    HallsPlacementApi.Current = null;
+    var repair = RunHalls();
+    True(repair.HasFailures);
+    Equal("PT_PowerAltar".GetStableHashCode(), ZDOMan.instance.Created.Single().GetPrefab());
+    Equal(0, ZoneSystem.instance.Pokes);
+}
+
+static void HallsExpandedRepair()
+{
+    var api = PrepareHalls("7_6_8_2", "pov_hallsgate_7_6 512_384_15");
+    GenerateHallsArea(); ZoneSystem.instance.AddGenerated(new(9, 6));
+    api.Obstructed = p => p.x < 550;
+    api.Candidate = (anchor, spread) => new Vector3(anchor.x + (spread < 128 ? 64 : 128), 77, anchor.z);
+    var repair = RunHalls();
+    True(!repair.HasFailures); Equal(1, api.Spawns);
+    var gate = GameWorld.AllZDOs().Single(z => z.GetPrefab() == "PoV_HallsGate".GetStableHashCode());
+    True(gate.GetPosition().x >= 550);
+    Equal(1, PassiveTree.WorldKeys.Records.Count(line => line.StartsWith("pov_hallsgate_7_6 ")));
+    True(!PassiveTree.WorldKeys.Records.Contains("pov_hallsgate_7_6 512_384_15"));
+}
+
+static void HallsUnexploredNeighbor()
+{
+    var api = PrepareHalls();
+    var anchor = new Vector2s(7, 6);
+    ZoneSystem.instance.AddGenerated(anchor);
+    api.Obstructed = p => ZoneSystem.GetZone(p) == anchor;
+    var poked = new List<Vector2s>();
+    ZoneSystem.instance.OnPoke = poked.Add;
+    RunHalls();
+    True(poked.All(z => z == anchor) && !GameWorld.IsGenerated(new(8, 6)));
+    Equal(0, api.Spawns); Equal(0, api.KeyWrites);
+}
+
+static void HallsRetired()
+{
+    var api = PrepareHalls("-7_6_8_2.7_-33_2_2", "pov_hallsgone 1_9_2.m7_6_8",
+        "pov_hallsdefer 7_-33.-2_0", "pov_hallsgate_m7_6 -384_384_37", "pov_hallsgate_7_m33 512_-2112_37");
+    GenerateHallsArea(-7, 6); GenerateHallsArea(7, -33);
+    var keys = PassiveTree.WorldKeys.Records.ToArray();
+    var repair = RunHalls();
+    True(repair.Summary.Contains("skipped=2") && keys.SequenceEqual(PassiveTree.WorldKeys.Records));
+    Equal(0, ZNet.instance.SaveCalls); Equal(0, ZoneSystem.instance.Pokes);
+    Equal(0, api.Spawns); Equal(0, api.KeyWrites);
+}
+
+static void HallsProtected()
+{
+    foreach (var name in new[] { "guard_stone", "player_workbench", "Player_tombstone", "custom_marker",
+        "Player", "PT_WardenAltar", "PoV_HallMapSession", "PT_BlightShrine", "PoV_HallsPadEdge" })
+    {
+        Reset(); var api = PrepareHalls(); GenerateHallsArea();
+        api.Obstructed = p => p.x != 512 || p.z != 384; // Offer just one fit, including during the sweep.
+        var obj = new ZDO(1, name, new(name == "guard_stone" ? 563 : 532, 77, 384))
+        {
+            Persistent = true, Creator = name == "player_workbench" ? 1 : 0
+        };
+        ZDOMan.instance.Add(obj);
+        var result = RunHalls("custom_marker");
+        True(result.HasFailures && obj.Valid && obj.Owner == 0);
+        Equal(0, api.Spawns); Equal(0, api.KeyWrites); Equal(0, ZoneSystem.instance.Pokes);
+    }
+}
+
+static void HallsFootprint()
+{
+    // The gate fits in 8,6 but the pad radius crosses into 9,6. Only offer this location.
+    var api = PrepareHalls(); GenerateHallsArea();
+    api.Candidate = (_, _) => new Vector3(528, 77, 384);
+    api.Obstructed = p => p.x != 528 || p.z != 384;
+    var area = ZoneSystem.instance;
+    var root = area.AddRoot(new(8, 6));
+    var repair = RunHalls();
+    True(repair.HasFailures && !area.HasRoot(new(9, 6)) && !GameWorld.IsGenerated(new(9, 6)));
+    Equal(0, api.Spawns); Equal(0, area.Pokes);
+    area.AddGenerated(new(9, 6));
+    repair = RunHalls();
+    True(!repair.HasFailures && GameWorld.TryGetRoot(new(8, 6), out var existing) && ReferenceEquals(root, existing));
+    Equal(1, api.Spawns); Equal(1, area.Pokes);
+}
+
+static void HallsSweep()
+{
+    var api = PrepareHalls(); GenerateHallsArea();
+    ZoneSystem.instance.AddGenerated(new(11, 6));
+    api.Candidate = (_, _) => null;
+    api.Obstructed = point => point.x < 680;
+    var result = RunHalls();
+    True(!result.HasFailures); Equal(1, api.Spawns); Equal(1, api.KeyWrites);
+    var gate = GameWorld.AllZDOs().Single(z => z.GetPrefab() == "PoV_HallsGate".GetStableHashCode());
+    Equal(new Vector2s(11, 6), ZoneSystem.GetZone(gate.GetPosition()));
+    True(!GameWorld.IsGenerated(new(9, 6)) && !GameWorld.IsGenerated(new(10, 6)));
+}
+
+static void HallsPlacementFailure()
+{
+    var api = PrepareHalls(); GenerateHallsArea();
+    api.Obstructed = _ => true;
+    var repair = RunHalls();
+    True(repair.HasFailures && repair.HallsReport.Contains("7_6"));
+    Equal(0, api.Spawns); Equal(0, api.KeyWrites);
+    Reset(); api = PrepareHalls(); GenerateHallsArea();
+    api.OmitEdge = true;
+    repair = RunHalls();
+    True(repair.HasFailures && repair.Summary.Contains("restored=0")); Equal(1, api.Spawns);
+    RunHalls();
+    Equal(1, api.Spawns);
+}
+
+static void HallsRaces()
+{
+    var api = PrepareHalls(); GenerateHallsArea();
+    ZNet.instance.OnSave = () => PassiveTree.WorldKeys.Records[0] = "pov_hallssites 7_6_2_2";
+    RunHalls();
+    Equal(1, ZNet.instance.SaveCalls); Equal(0, api.Spawns); Equal(0, api.KeyWrites);
+    foreach (var duringFit in new[] { false, true })
+    {
+        Reset(); api = PrepareHalls(); GenerateHallsArea();
+        ZoneSystem.instance.AddGenerated(new(10, 6));
+        ZDO? native = null;
+        void Arrive()
+        {
+            // Simulate PoV choosing a different spot in the last fit after loading.
+            // Only a world-wide identity check detects this gate outside the footprint.
+            if (native != null || ZoneSystem.instance.Pokes == 0) return;
+            native = api.AddEntrance(new(7, 6), Heightmap.Biome.BlackForest, new(640, 77, 384));
+            if (!duringFit) PassiveTree.WorldKeys.Records.Add("pov_hallsgate_7_6 640_384_37");
+        }
+        if (duringFit) api.OnFit = Arrive;
+        else WorldGenerator.instance.OnHeight = Arrive;
+        var result = RunHalls();
+        True(native != null && native.IsValid()); Equal(0, api.Spawns); Equal(0, api.KeyWrites);
+        // A gate alone may still be mid-creation. Leave it for the next command,
+        // while a complete gate plus key can be reported as already restored.
+        True(!result.HasFailures && result.Summary.Contains(duringFit ? "skipped=1" : "existing=1"));
+        var repeat = RunHalls();
+        True(!repeat.HasFailures && repeat.Summary.Contains(duringFit ? "records=1" : "existing=1"));
+        Equal(0, api.Spawns); Equal(duringFit ? 1 : 0, api.KeyWrites);
+    }
+}
+
+static void HallsCancel()
+{
+    var api = PrepareHalls(); GenerateHallsArea();
+    var authorized = true;
+    ZoneSystem.instance.OnPoke = _ => authorized = false;
+    var (_, error) = RepairPov(authority: () => { if (!authorized) throw new OperationCanceledException(); });
+    True(!authorized && error is OperationCanceledException);
+    Equal(0, api.Spawns); Equal(0, api.KeyWrites);
+    True(!GameWorld.HasPendingZoneCleanup);
 }
 
 static void PovGateInvalid()

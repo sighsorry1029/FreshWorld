@@ -21,7 +21,7 @@ namespace FreshWorld
     {
         public const string Author = "sighsorry";
         public const string ModName = "FreshWorld";
-        public const string ModVersion = "1.2.5";
+        public const string ModVersion = "1.2.6";
         public const string ModGUID = Author + "." + ModName;
         public const string PluginGuid = ModGUID;
         public const string PluginName = ModName;
@@ -55,6 +55,7 @@ namespace FreshWorld
         private ManualRequest? pendingManual;
         private string? activeRunId;
         private bool activePovRepair;
+        private string? lastPovResult;
         private string progress = "Idle.";
 
         private sealed class ManualRequest
@@ -344,7 +345,8 @@ namespace FreshWorld
                 AttachHost(context.Network);
                 if (action == FreshWorldCommandAction.Status)
                 {
-                    context.Reply(StatusMessage());
+                    var status = StatusMessage();
+                    context.Reply(lastPovResult == null ? status : LimitStatus(status, 1750 - lastPovResult.Length) + "\n" + lastPovResult);
                     return;
                 }
                 if (runner != null || activeRunId != null)
@@ -416,7 +418,8 @@ namespace FreshWorld
             {
                 RequireAuthority();
                 var repair = new PathOfValheimRepair(RequireAuthority,
-                    message => { progress = message; Logger.LogInfo(message); context.Reply(message); });
+                    message => { progress = message; Logger.LogInfo(message); context.Reply(message); },
+                    settings.Options.AlwaysProtectedPrefabs);
                 backendLease = AcquireMaintenanceLease();
                 activePovRepair = true;
                 progress = "Checking recorded PoV altars and Halls entrances.";
@@ -427,10 +430,14 @@ namespace FreshWorld
                     {
                         try
                         {
-                            var result = (success ? "Completed. " : "Stopped: " + (failure?.Message ?? "authority or world session changed") + ". ") +
-                                repair.Summary + (success ? " Changes use the game's normal saves." : " Completed changes remain; no automatic retry.");
+                            var outcome = !success ? "Stopped. " + (failure?.Message ?? "Authority or world session changed") + ". " :
+                                repair.HasFailures ? "Finished with failures. " : "Completed. ";
+                            var result = outcome + repair.Summary +
+                                (success ? " Changes use the game's normal saves." : " Completed changes remain. No automatic retry.");
                             progress = result;
-                            if (success) Logger.LogInfo(result); else Logger.LogWarning(result);
+                            var halls = repair.HallsReport;
+                            lastPovResult = LimitStatus("Last PoV command — " + result + (halls.Length == 0 ? "" : "\n" + halls), 1400);
+                            if (success && !repair.HasFailures) Logger.LogInfo(result); else Logger.LogWarning(result);
                             context.Reply(result);
                         }
                         finally
@@ -438,7 +445,8 @@ namespace FreshWorld
                             backendLease?.Dispose(); backendLease = null; activePovRepair = false;
                         }
                     });
-                context.Reply("Checking PoV records for missing Warden/Power altars and Halls entrances. PoV handles entrances that require terrain pads.");
+                lastPovResult = null;
+                context.Reply("Checking and restoring missing PoV Warden/Power altars and Halls entrances on generated land. No player visit required. Use freshworld status for results.");
             }
             catch (Exception error)
             {
@@ -447,6 +455,16 @@ namespace FreshWorld
                 Logger.LogWarning("PoV repair could not start: " + error);
                 context.Reply("PoV repair could not start: " + error.Message);
             }
+        }
+
+        // RCON only captures synchronous replies. Leave room for the prefix in a 1,800-character response.
+        private static string LimitStatus(string text, int limit)
+        {
+            if (text.Length <= limit) return text;
+            const string notice = "... See the host log for details.";
+            var end = limit - notice.Length;
+            var line = text.LastIndexOf('\n', end);
+            return text.Substring(0, line > 0 ? line : end) + notice;
         }
 
         private string StatusMessage()
@@ -465,7 +483,8 @@ namespace FreshWorld
                 ", resources=" + settings.Options.VegetationEnabled + ", locations=" + settings.Options.LocationsEnabled +
                 "; safeZones=" + settings.Options.ZoneSafeZones + "/" + settings.Options.VegetationSafeZones + "/" +
                 settings.Options.LocationSafeZones + " (zones/resources/locations). ";
-            if (last == null) return policy + "Idle. No maintenance has run in this world's recorded history.";
+            if (last == null) return policy + (lastPovResult == null ?
+                "Idle. No maintenance has run in this world's recorded history." : "Idle. No resets recorded.");
             if (last.Status == RunStatus.Completed && last.Message.Length > 0)
                 return policy + "Idle. Last run: Partially completed (" + last.Run.Id + "). " + last.Message;
             return policy + "Idle. Last run: " + last.Status + " (" + last.Run.Id + ").";
@@ -669,6 +688,7 @@ namespace FreshWorld
             sessionFaulted = false;
             activeRunId = null;
             activePovRepair = false;
+            lastPovResult = null;
             progress = "Idle.";
         }
 

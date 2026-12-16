@@ -267,9 +267,9 @@ Odin's Hollow is detected automatically. When its registered `OdinsHollowDungeon
 
 The entrance follows normal location regeneration. Odin's Hollow creates its new layout through its own owner-side loading and AutoGenerate policy, so the new interior may appear after a later visit. FreshWorld does not call its force-generate commands. Wand-created dungeons are not selected as native world locations. Other mods' multi-sector or unusually low sky dungeons are not automatically supported by this integration.
 
-Run `freshworld pov` to restore missing `PT_WardenAltar`, `PT_PowerAltar`, and previously placed `PoV_HallsGate` objects from valid PoV server records. It checks saved objects in active and inactive zones, saves before creating anything, and rechecks records and objects before creation. Halls entrances retain the original site ID, theme, variant, and recorded level; an existing entrance with the same ID anywhere in the world prevents duplication. Missing or ambiguous records are skipped. It does not reset zones or change PoV progression, discovery, map records, or personal sessions. The command is manual and independent of the protection switches; automatic resets never invoke repair.
+Run `freshworld pov` once to find and restore missing Warden and Power altars and Halls entrances. The host checks saved objects in active and inactive zones, saves before making changes, and rechecks each candidate. On PoV 7.5.7, a saved natural site on generated land is eligible even if the entrance never appeared or lost its coordinates. No player needs to visit. The command leaves unexplored terrain to PoV. Planned sites alone do not block resets. Automatic resets never run this repair.
 
-Lost Warden offerings and personal dungeon sessions cannot be recovered. Stored X/Z coordinates are rounded; original height and direction are absent. FreshWorld reconstructs height and uses a stable direction, so inspect repaired entrances and their return positions. Protection does not prevent native placement from extending across a zone boundary. See [PoV compatibility and recovery](path-of-valheim-compatibility.md) for matching rules and validation limits.
+PoV chooses a suitable position and heading near the original site and creates the terrain pads. An existing gate with the same site ID anywhere in the world prevents duplication. If only its coordinate record is missing, FreshWorld asks PoV to write the record. Use `freshworld status` to check the latest result and entrance coordinates in this session. Lost offerings, personal sessions and rewards cannot be recovered. See [PoV compatibility and recovery](path-of-valheim-compatibility.md) for matching rules and validation limits.
 
 ### Runic ore and azurite
 
@@ -325,7 +325,7 @@ Use the game's F5 console. If it is unavailable, add -console to the game's laun
 | freshworld | Request one restoration using the current host cfg. |
 | freshworld status | Show running or pending work, or the applied policy and last recorded result while idle, without starting restoration. |
 | freshworld invasions | Inspect active Jotun invasions and host objective ZDOs without changing the world. |
-| freshworld pov | Save and restore missing Warden/Power altars and recorded Halls entrances. |
+| freshworld pov | Find and restore missing Warden and Power altars and Halls entrances. |
 
 Only these four command forms are accepted. Reset settings and protection rules are explained above and in the cfg descriptions.
 

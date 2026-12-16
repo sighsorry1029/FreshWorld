@@ -12,7 +12,7 @@ using UnityEngine;
 namespace FreshWorld.Engine;
 
 /// <summary>Manual, missing-only recovery from PoV's authoritative altar and Halls entrance records.</summary>
-internal sealed class PathOfValheimRepair
+internal sealed partial class PathOfValheimRepair
 {
     private const float SaveTimeoutSeconds = 180f;
     private const string HallsGate = "PoV_HallsGate";
@@ -41,21 +41,26 @@ internal sealed class PathOfValheimRepair
     private readonly long worldUid = ZNet.instance.GetWorldUID();
     private readonly MethodInfo lines;
     private readonly MethodInfo synced;
-    private readonly bool hasEntranceSeating;
+    private bool hasEntranceSeating;
     private readonly Action requireAuthority;
     private readonly Action<string> log;
     private int restored, existing, skipped, invalid;
 
-    public string Summary => $"PoV repair: restored={restored}, existing={existing}, skipped={skipped}, invalid records={invalid}.";
+    public string Summary => $"PoV repair: restored={restored}, existing={existing}, skipped={skipped}, invalid records={invalid}, " +
+        $"records={keysRestored}, unexplored={unexplored}, failed={failed}.";
+    public string HallsReport => string.Join("\n", hallResults);
+    public bool HasFailures => failed != 0 || invalid != 0;
 
-    public PathOfValheimRepair(Action requireAuthority, Action<string> log)
+    public PathOfValheimRepair(Action requireAuthority, Action<string> log, IEnumerable<string>? protectedPrefabs = null)
     {
         this.requireAuthority = requireAuthority;
         this.log = log;
         if (!Chainloader.PluginInfos.TryGetValue("treextr.pathofvalheiman", out var plugin))
             throw new InvalidOperationException("Path of Valheiman is not installed on this host.");
-        var assembly = plugin.Instance.GetType().Assembly;
-        hasEntranceSeating = assembly.GetType("PassiveTree.Encounters.Halls.HallsSeat") != null;
+        assembly = plugin.Instance.GetType().Assembly;
+        hasEntranceSeating = assembly.GetType("PassiveTree.Encounters.Halls.HallsSeat") != null ||
+            scene.GetPrefab(PathOfValheimDungeons.GatePad) != null || scene.GetPrefab(PathOfValheimDungeons.GateEdge) != null;
+        foreach (var id in protectedPrefabs ?? Array.Empty<string>()) protectedIds.Add(id.GetStableHashCode());
         var type = assembly.GetType("PassiveTree.WorldKeys");
         var read = type?.GetMethod("Lines", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
         var ready = type?.GetProperty("Synced", BindingFlags.Public | BindingFlags.Static)?.GetGetMethod();
@@ -69,7 +74,11 @@ internal sealed class PathOfValheimRepair
     public IEnumerator Run()
     {
         RequireWorld();
-        var records = ReadRecords();
+        var snapshot = ReadLines();
+        // A missing/renamed template must not turn a modern world into a legacy direct-ZDO repair.
+        hasEntranceSeating |= HasSiteAssignment(snapshot);
+        var records = ReadRecords(snapshot);
+        var halls = hasEntranceSeating ? PlanHalls(snapshot) : new List<HallSite>();
         var candidates = new List<Record>();
         foreach (var record in records.OrderBy(r => r.Prefab, StringComparer.Ordinal).ThenBy(r => r.X).ThenBy(r => r.Z))
         {
@@ -83,7 +92,7 @@ internal sealed class PathOfValheimRepair
             else CountSkipped(record, reason);
             yield return null;
         }
-        if (candidates.Count == 0) yield break;
+        if (candidates.Count == 0 && halls.Count == 0) yield break;
 
         yield return MaintenanceSave.Run(network, zones, RequireWorld, log, "before PoV repair", SaveTimeoutSeconds);
         foreach (var record in candidates)
@@ -103,7 +112,7 @@ internal sealed class PathOfValheimRepair
 
             // PoV and other mods keep ticking during our save/yields. Never trust the planning snapshot.
             RequireWorld();
-            var currentRecords = ReadRecords();
+            var currentRecords = ReadRecords(ReadLines(), false);
             var reason = currentRecords.Contains(record) ? Observe(record, currentRecords) : "record was removed";
             if (reason != null) { CountSkipped(record, reason); continue; }
             RequireWorld();
@@ -138,6 +147,12 @@ internal sealed class PathOfValheimRepair
             }
             restored++;
             log("Restored " + Label(record) + ".");
+            yield return null;
+        }
+        foreach (var site in halls)
+        {
+            yield return WaitForWorld();
+            yield return RestoreHall(site);
             yield return null;
         }
     }
@@ -187,7 +202,7 @@ internal sealed class PathOfValheimRepair
         // Placement records omit the fitted heading. Only PoV can seat this kind of gate and its terrain pads.
         if (record.Prefab == HallsGate && (hasEntranceSeating || scene.GetPrefab(PathOfValheimDungeons.GatePad) != null ||
             scene.GetPrefab(PathOfValheimDungeons.GateEdge) != null))
-            return "this entrance needs PoV terrain placement; visit the original site so PoV can check it";
+            return "PoV terrain placement changed, run freshworld pov again";
         var nearby = false;
         // 30m ambiguity radius is smaller than a 64m sector. Include inactive sector ZDOs.
         for (var x = center.x - 1; x <= center.x + 1; x++)
@@ -210,15 +225,19 @@ internal sealed class PathOfValheimRepair
     private static double Distance(double x, double z, double otherX, double otherZ) =>
         (x - otherX) * (x - otherX) + (z - otherZ) * (z - otherZ);
 
-    private HashSet<Record> ReadRecords()
+    private string[] ReadLines()
     {
         if (synced.Invoke(null, null) is not true)
             throw new InvalidOperationException("Path of Valheiman world records are not ready; try again after loading finishes.");
         var source = lines.Invoke(null, null) as IReadOnlyList<string> ??
             throw new InvalidOperationException("PoV returned no world record collection.");
+        return source.ToArray();
+    }
+
+    private HashSet<Record> ReadRecords(string[] snapshot, bool countErrors = true)
+    {
         var records = new HashSet<Record>();
-        invalid = 0;
-        var snapshot = source.ToArray();
+        var errors = 0;
         foreach (var line in snapshot)
         {
             if (line == null) continue;
@@ -235,36 +254,44 @@ internal sealed class PathOfValheimRepair
             if (parts.Length != 2 || !int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var x) ||
                 !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var z) ||
                 !ValidCoordinate(x) || !ValidCoordinate(z))
-            { invalid++; continue; }
+            { errors++; continue; }
             records.Add(new Record(prefab, x, z));
         }
-        ReadGateRecords(snapshot, records);
+        if (!hasEntranceSeating && !HasSiteAssignment(snapshot))
+            foreach (var site in ReadSites(snapshot, ref errors))
+                if (site.Placement.HasValue) records.Add(site.Placement.Value);
+        if (countErrors) invalid += errors;
         return records;
     }
 
-    private void ReadGateRecords(string[] source, HashSet<Record> records)
+    private static bool HasSiteAssignment(string[] source) => source.Any(line => line == "pov_hallsplace" ||
+        line?.StartsWith("pov_hallsplace ", StringComparison.Ordinal) == true);
+
+    private static List<HallSite> ReadSites(string[] source, ref int errors)
     {
-        // KnownSites/SpawnAt are not read-only APIs: they may place sites or assign a new identity.
-        // Only reconstruct a natural entrance having both a unique site and a placement record.
-        var linesByKey = source.Where(line => line != null).Select(line => line.Split(new[] { ' ' }, 2))
+        // Read saved keys only. Calling KnownSites can itself allocate and retire world sites.
+        var linesByKey = source.Where(line => line != null && line.StartsWith("pov_halls", StringComparison.Ordinal))
+            .Select(line => line.Split(new[] { ' ' }, 2))
             .GroupBy(parts => parts[0], StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
-        var sites = new Dictionary<string, (int X, int Z, int Theme, int Mode)>(StringComparer.Ordinal);
+        var sites = new Dictionary<string, HallSite>(StringComparer.Ordinal);
         var duplicates = new HashSet<string>(StringComparer.Ordinal);
-        if (linesByKey.TryGetValue("pov_hallssites", out var siteLines) && siteLines.Length == 1 && siteLines[0].Length == 2)
+        if (linesByKey.TryGetValue("pov_hallssites", out var siteLines))
         {
-            foreach (var row in siteLines[0][1].Split('.'))
+            if (siteLines.Length != 1) { errors++; return new List<HallSite>(); }
+            var rows = siteLines[0].Length == 2 ? siteLines[0][1] : "";
+            foreach (var row in rows.Length == 0 ? Array.Empty<string>() : rows.Split('.'))
             {
                 var parts = row.Split('_');
                 if (parts.Length < 2 || !Integer(parts[0], out var x) || !Integer(parts[1], out var z) ||
-                    x < short.MinValue || x > short.MaxValue || z < short.MinValue || z > short.MaxValue)
-                { invalid++; continue; }
+                    x <= short.MinValue || x >= short.MaxValue || z <= short.MinValue || z >= short.MaxValue)
+                { errors++; continue; }
                 var site = FormattableString.Invariant($"{x}_{z}");
-                if (parts.Length != 4 || !Integer(parts[2], out var biome) || !Integer(parts[3], out var mode) || mode < 0 || mode > 2)
-                { duplicates.Add(site); invalid++; continue; }
+                if (parts.Length != 4 || site != parts[0] + "_" + parts[1] ||
+                    !Integer(parts[2], out var biome) || !Integer(parts[3], out var mode) || mode < 0 || mode > 2)
+                { duplicates.Add(site); errors++; continue; }
                 var theme = biome switch { 1 => 0, 8 => 1, 2 => 2, 4 => 3, 16 => 4, 512 => 5, 32 => 6, 64 => 7, _ => -1 };
-                if (theme < 0) { duplicates.Add(site); invalid++; continue; }
-                if (sites.ContainsKey(site)) duplicates.Add(site);
-                else sites.Add(site, (x, z, theme, mode));
+                if (theme < 0 || sites.ContainsKey(site)) { duplicates.Add(site); errors++; continue; }
+                sites.Add(site, new HallSite(site, new Vector2s((short)x, (short)z), (Heightmap.Biome)biome, theme, mode));
             }
         }
         foreach (var pair in linesByKey.Where(pair => pair.Key.StartsWith("pov_hallsgate_", StringComparison.Ordinal)))
@@ -272,13 +299,14 @@ internal sealed class PathOfValheimRepair
             var site = pair.Key.Substring("pov_hallsgate_".Length).Replace("m", "-");
             if (pair.Key != "pov_hallsgate_" + site.Replace("-", "m") || pair.Value.Length != 1 || pair.Value[0].Length != 2 ||
                 duplicates.Contains(site) || !sites.TryGetValue(site, out var data))
-            { invalid++; continue; }
+            { duplicates.Add(site); errors++; continue; }
             var parts = pair.Value[0][1].Split('_');
             if (parts.Length != 3 || !Integer(parts[0], out var x) || !Integer(parts[1], out var z) ||
                 !ValidCoordinate(x) || !ValidCoordinate(z) || !Integer(parts[2], out var level) || level <= 0)
-            { invalid++; continue; }
-            records.Add(new Record(HallsGate, x, z, site, data.Theme, (data.X + data.Z) & 1, level, data.Mode));
+            { duplicates.Add(site); errors++; continue; }
+            data.Placement = new Record(HallsGate, x, z, site, data.Theme, data.Variant, level, data.Mode);
         }
+        return sites.Values.Where(s => !duplicates.Contains(s.Id)).ToList();
     }
 
     private static bool Integer(string text, out int value) => int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);

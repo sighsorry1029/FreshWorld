@@ -1,6 +1,6 @@
 # Path of Valheiman compatibility and recovery
 
-FreshWorld protects PoV objectives. The manual `freshworld pov` command restores missing Warden and Power altars and checks recorded Halls entrances. PoV handles gates that need terrain pads. Natural azurite and runic ore deposits can renew when a fully reset zone generates again.
+FreshWorld protects PoV objectives. The manual `freshworld pov` command finds and restores missing Warden and Power altars and Halls entrances. Natural azurite and runic ore deposits can renew when a fully reset zone generates again.
 
 ## Protection
 
@@ -41,7 +41,7 @@ If PoV or Odin's Hollow is absent, FreshWorld looks for saved evidence during it
 
 Zone cleanup records explicitly retained survivors and requires all planned deletions to finish before releasing generation state. Unknown residual objects, changed ownership, or newly retained content stop regeneration. Manually loaded zones with retained dungeon content are handed back to normal streaming rather than forcing their controllers to unload. Interrupted cleanup can leave completed changes; this is not a transaction or rollback.
 
-Compatibility checks use actual registry/getter signatures, reach constants, layout fields, saved schema, and coordinates rather than a mod version or whole-DLL hash allowlist. Game saves, connections, and PoV's own lifecycle remain unpatched. Protection does not restore lost sessions, items, or run progress. The separate manual command can restore a missing entrance only when valid placement records remain.
+Compatibility checks use registry and getter signatures, reach constants, layout fields, the saved schema, and coordinates. Protection does not restore lost sessions, items, or run progress. A planned site alone never reserves a zone. Only the separate manual command attempts entrance repair.
 
 The Halls contract was inspected in the original PoV 6.0.6 DLL (SHA-256 `5E2F52FE93691DE69C0BDE7CF0BADD4B62BE34111D3A382304C3A7A86372A734`). The related Odin's Hollow integration was checked against original 2.2.4 code and embedded prefab data. It resolves the fixed entrance and saved room geometry as oriented 3D boxes, adds ID-owned and linked contents, and leaves surrounding surface generation state unchanged. Its normal Ghost proxy placement and later owner-side AutoGenerate remain responsible for new interiors. The integration does not force either mod to generate overlapping dungeons or solve their original placement collisions.
 
@@ -51,29 +51,39 @@ Source-linked tests exercise same-sector ground/native-sky deletion with PoV pre
 
 Run `freshworld pov` from an authorized local host, server administrator client, or dedicated console/RCON. There is no additional `repair` argument. The operation is manual: neither automatic resets nor the plain `freshworld` command invoke it. PoV must be installed and ready on the host.
 
-**Halls entrances with terrain pads.** On PoV 6.0.15, visit the original site and leave its zone loaded so PoV can detect a missing natural entrance and choose a suitable position and heading. Its saved coordinates omit the original heading. FreshWorld reports the missing gate and leaves the gate, terrain pads, and site record to PoV. Recovery may place the entrance nearby. The command can still restore both types of altar in the same run. Older Halls implementations without seating use the recorded-entrance recovery below.
+**Halls of Oaths on PoV 7.5.7.** Run the command once. It needs neither a prior `pt_halls respawn` nor a player near the site. RCON can return while work is still in progress. Use `freshworld status` to read progress or the last result in the current host session. The host log keeps the full list. The summary counts restored physical objects separately from repaired records. Each Halls result identifies the biome and original zone. Use the reported X/Z to locate a standing or restored gate.
 
-The host reads PoV's recorded coordinates and checks saved ZDOs in active and inactive sectors. It does not generate or load zones. A world save must finish successfully before any creation; a no-op does not request a save. Each missing candidate is checked again after saving and immediately before creation. New objects are persistent, server-owned ZDOs. Results and skipped positions appear in the requesting console and the host log.
+The host compares PoV's saved sites with entrances in all saved sectors. If changes are possible it waits for a successful world save. It checks the site and objects again after the save and before writing. Back up the world first. PoV's normal placement levels ground, paints dirt and can clear wild trees or rocks along the approach.
 
-Matching rules:
+| Site state | Action |
+| --- | --- |
+| Unexplored, retired or awaiting PoV placement decisions | Leave it to PoV. No terrain generation or permanent protection. |
+| A complete gate stands and only its placement record is missing | Restore the record through PoV without moving the gate. |
+| The original zone is generated and the gate is missing | Try PoV's normal search, then sample more points within 250 m. Temporarily load only generated terrain for promising candidates and repeat the fit checks. |
+| A placement is safe | PoV creates the gate under its original site ID, chooses the theme, variant and current encounter level, places four terrain pads, and updates the coordinate record. FreshWorld verifies the saved objects and record. |
+| No safe ground, ambiguous identity or incomplete gate | Report the problem. No forced overlap, deletion or second gate. |
+
+PoV's fit checks include the biome, nearby locations, terrain and other entrances. FreshWorld also checks the surrounding saved sectors for player builds, wards, tombstones and protected objects. It requires generated ground across a 22 m radius. A stale coordinate key can exclude nearby spots during PoV's fit check. FreshWorld keeps that key until PoV places a replacement. A successful repair can move the entrance away from an old map pin.
+
+### Record matching and older versions
 
 - `PT_WardenAltar`, `PT_PowerAltar`, and recorded natural `PoV_HallsGate` entrances without terrain seating are eligible for direct restoration. Coordinates must come from PoV world records.
 - For altars, an existing object of the same prefab within 2m horizontally counts as present, regardless of height. This tolerates PoV's rounded coordinate storage and includes inactive objects. A same-prefab object farther than 2m but within 30m is ambiguous and is skipped. Exact duplicate altar records are deduplicated.
 - For Halls, any saved gate with the same `h.gsite` anywhere in the world counts as present, including a moved gate. A gate with a different or missing identity within 30m is ambiguous. Distinct nearby coordinate records for the same prefab also block creation.
-- Malformed or out-of-range records are skipped. Missing PoV read contracts, unready data, or unavailable persistent prefabs stop repair. Save refusal or save failure prevents creation.
+- Malformed or out-of-range records are skipped. Missing world data or a failed save stops repair. If the terrain placement API or prefabs are incompatible, seated entrances are left to PoV and eligible altar repairs can still proceed.
 - Existing or moved objects are not deleted, repositioned, or merged. If an existing object is unusable, inspect it separately instead of expecting this command to replace it.
 
 PoV stores Warden records as `pov_warden_altars_2_<X>_<Z>` (also reading `pov_warden_altar_1_`) and Power records as `pov_power_at_<X>_<Z>`. `pov_power_at_done_1` is a completion marker, not coordinates. FreshWorld checks the installed plugin's public `WorldKeys.Lines()` and `Synced` contracts, rather than pinning its version. Reflection metadata lives only for this repair operation. Runtime DLL replacement is unsupported.
 
-Halls repair requires a unique, recognized row in `pov_hallssites` and its corresponding `pov_hallsgate_<site>` placement record. Unplaced sites, unknown schemas, conflicting records, unsupported biomes, and manual random-ID gates are skipped. The record's X/Z need not lie in the original site zone: PoV can place an entrance beside another dungeon in a neighboring sector. FreshWorld preserves `h.gsite`, `h.gtheme`, `h.gvar`, and the recorded `pt.enc.lvl`. It does not call `KnownSites`, `SpawnAt`, or native generation methods, which can change sites, identities, or world keys. Identity lookup scans saved ZDOs during this manual command; no permanent index or per-frame scan is added.
+Modern Halls repair requires a unique natural site in `pov_hallssites` and completed site assignment (`pov_hallsplace 1`). Entries in `pov_hallsdefer` or `pov_hallsgone` are excluded. A missing `pov_hallsgate_<site>` is expected after some native recovery attempts. FreshWorld never allocates sites, adopts a manual gate or bulk-resets placement keys. The per-command adapter checks PoV methods, relevant instructions and active patches. A changed contract can disable this integration.
 
-The restored X/Z matches PoV's rounded coordinates. Original height and rotation are not stored there: FreshWorld uses procedural height and a stable rotation. Halls' normal loading code aligns the entrance to loaded terrain; its direction and nearby return position may differ. Inspect entrance interaction and return placement, especially on edited terrain. Existing discovery and map records remain unchanged. Stale/manual pins or lost server records cannot supply missing placement records.
+Older gates without terrain seating still require both the site and the original placement record. FreshWorld uses rounded X/Z, procedural height, a stable heading and the recorded level. This path never runs for gates with terrain pads. On versions without the supported seating contract, visit the original site and allow PoV to attempt its own placement.
 
 Warden shard/blood deposits on a deleted altar are lost; the replacement starts empty. Power progression remains in PoV's world keys. Do not clear generation-complete or progression keys to repair a missing physical altar. A backup is needed to recover lost per-object state exactly.
 
 Repair requires the normal host/admin/RCON authority and revalidates it throughout execution. It cannot overlap a FreshWorld reset or another repair, and it rejects startup, pause, save, pending maintenance, and faulted-session admission. Config edits wait until the operation finishes. Protection switches do not disable this explicit repair command; automatic reset scheduling and history are not consumed or rescheduled by repair.
 
-If interrupted, completed creations remain and no automatic retry occurs. A captured object whose initialization fails is queued for native deletion and the batch stops; this is not a transactional rollback. Final changes use the game's normal saves. After repair, inspect the altar's height and interaction, save normally, and verify persistence after reconnecting or restarting. Repeating the command skips replacements that already exist.
+If interrupted, completed changes remain. A partially created PoV entrance is reported for inspection and left in place. There is no automatic retry. Final changes use the game's normal saves. Inspect interaction and return placement, save normally, and verify persistence after reconnecting or restarting. Repeating the command skips replacements that already exist.
 
 This command does not create `PoV_HallMapSession`, runs, merchants, treasure caches, Blight controllers, monoliths, azurite, or rewards. Lost session investments and reward claims cannot safely be reconstructed from an entrance. Warden and Power altars are independent world objects, not Halls entrance children; Halls lobby altar props are separate dungeon content. Restarting alone is not a reliable repair for the two world altars because PoV retains generation-complete keys separately from physical objects.
 
@@ -119,6 +129,7 @@ EWD placement does not adopt PoV's existing objects, restore its original altar 
 
 Original binaries inspected:
 
+- PoV 7.5.7, SHA-256 `6337A907251702BFE5ED45F673E207D439A96CE2B3197C659B8F9778319A14C9`. The Halls adapter bound to the original DLL under client and dedicated Valheim 1.0.32 Mono. The checks exercise rejection of conflicting patches before binding and writing. Simulated world tests cover two generated and five unexplored sites, duplicate prevention, blocked ground, record-only recovery, cancellation and incomplete pads. Actual multiplayer placement and RCON delivery remain unverified.
 - PoV plugin 5.1.2, SHA-256 `E72B03AD5896B484560D4DE3ADD0EEA307E1566D1F274A8847B38F22D8869F03`.
 - PoV 6.0.15, SHA-256 `6F4870DBE545AE94D99518BB18FB8F969CF180C3BD113861DFF5670301EF5A6A`. Its gate placement creates persistent terrain pads. Its missing-gate check runs on loaded, generated sites. The saved run schemas, live registries, objective keys, altar records, and natural and Blight azurite paths still match the integration. All 87,021 part and anchor positions in the 209 embedded interior layouts checked fit the existing protection bounds. Entrance and kit templates were outside that coordinate check.
 - Valheim 1.0.21 original Windows client and dedicated-server assemblies. Both contain the location hash index used to recognize a placed Odin's Hollow entrance after removal.

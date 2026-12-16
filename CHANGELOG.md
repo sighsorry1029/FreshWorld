@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.6
+
+- On Path of Valheiman 7.5.7, run `freshworld pov` once to find and restore missing Halls of Oaths entrances on generated land. No player needs to visit the site. PoV places the entrance and its terrain pads at a safe spot within 250 m of the original site.
+- If a gate is already standing but its coordinates are missing, FreshWorld restores the record without moving the gate. Unexplored sites, conflicting records and unsafe locations are left alone. Planned sites alone do not block resets.
+- Use `freshworld status` in the console or over RCON to check the last PoV repair in the current world session. It now lists entrance coordinates and explains skipped or failed repairs.
+
 ## 1.2.5
 
 - If a planned object survives deletion and FreshWorld can confirm the problem is confined to one zone or location group, maintenance skips that area for the rest of the run and continues elsewhere. Objects already removed stay removed. Check `freshworld status` for partial results. The next run checks the area again.

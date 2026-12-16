@@ -7,7 +7,7 @@ using HarmonyLib;
 
 internal static class NativeSavePatchRegression
 {
-    internal static void RunPov(string managedDirectory, string pluginPath, string povPath, bool runicOnly = false)
+    internal static void RunPov(string managedDirectory, string pluginPath, string povPath, string mode)
     {
         ResolveEventHandler resolve = (_, request) =>
         {
@@ -26,7 +26,12 @@ internal static class NativeSavePatchRegression
             var game = Assembly.LoadFrom(Path.Combine(managedDirectory, "assembly_valheim.dll"));
             var plugin = Assembly.LoadFrom(Path.GetFullPath(pluginPath));
             var pov = Assembly.LoadFrom(Path.GetFullPath(povPath));
-            if (runicOnly)
+            if (mode == "--pov-halls")
+            {
+                CheckHalls(plugin, pov);
+                return;
+            }
+            if (mode == "--pov-runic")
             {
                 CheckRunic(game, plugin, pov);
                 return;
@@ -49,6 +54,45 @@ internal static class NativeSavePatchRegression
             AppDomain.CurrentDomain.AssemblyResolve -= resolve;
         }
     }
+
+    private static void CheckHalls(Assembly plugin, Assembly pov)
+    {
+        var type = plugin.GetType("FreshWorld.Engine.HallsPlacementApi", true)!;
+        var bind = type.GetMethod("Bind", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object Bind() => bind.Invoke(null, new object[] { pov })!;
+        var adapter = Bind();
+        var keys = pov.GetType("PassiveTree.WorldKeys", true)!;
+        var set = keys.GetMethod("Set", new[] { typeof(string) })!;
+        var remove = keys.GetMethod("Remove", new[] { typeof(string) })!;
+        var foreign = new Harmony("FreshWorld.Tests.HallsForeignPatch");
+        var sentinel = new HarmonyMethod(typeof(NativeSavePatchRegression), nameof(UnexpectedWorldKeyWrite));
+        try
+        {
+            foreign.Patch(remove, prefix: sentinel);
+            Bind(); // Unrelated methods on the same type must not disable repair.
+            foreign.Patch(set, prefix: sentinel);
+            ExpectPatched(() => Bind());
+            // Simulate a patch installed after planning, before a record-only repair.
+            ExpectPatched(() => type.GetMethod("SetKey")!.Invoke(adapter, new object[] { "pov_hallsgate_0_0 1_2_3" }));
+            if (!Harmony.GetPatchInfo(set).Owners.Contains(foreign.Id) ||
+                !Harmony.GetPatchInfo(remove).Owners.Contains(foreign.Id))
+                throw new Exception("Halls check removed another owner's patch.");
+        }
+        finally { foreign.UnpatchSelf(); }
+        Bind();
+        System.Console.WriteLine("PASS Halls placement binds original PoV, tolerates unrelated hooks, rejects patched WorldKeys.Set before binding and writing, and rebinds after removal.");
+
+        static void ExpectPatched(Action check)
+        {
+            try { check(); }
+            catch (TargetInvocationException error) when (error.InnerException is NotSupportedException reason &&
+                reason.Message.Contains("WorldKeys.Set")) { return; }
+            throw new Exception("Halls placement accepted a patched WorldKeys.Set.");
+        }
+    }
+
+    // Neither original key mutator may run outside a game world, including on a failed check.
+    private static void UnexpectedWorldKeyWrite() => throw new Exception("The Halls adapter tried to write a world key.");
 
     private static void CheckRunic(Assembly game, Assembly plugin, Assembly pov)
     {

@@ -105,6 +105,13 @@ internal sealed class PathOfValheimProtection
         _dungeons?.CaptureIndexed(objects);
     }
 
+    // The entrance placement can terraform and remove wild objects. Avoid physical
+    // objectives conservatively without indexing or loading personal dungeon runs.
+    internal static bool IsEntranceObstacle(int prefab) =>
+        PathOfValheimDungeons.ProtectsSurfaceZone(prefab) || prefab == WardenAltar || prefab == PowerAltar ||
+        prefab == Ragn || prefab == Sigrid || prefab == Wanderer || prefab == TreasureCache ||
+        prefab == Controller || prefab == BlightAltar || prefab == BlightShrine || prefab == Monolith || prefab == MirrorTotem;
+
     private bool IsFixedObjective(int prefab) =>
         (_protectDungeons && PathOfValheimDungeons.ProtectsSurfaceZone(prefab)) ||
         (_protectAltars && (prefab == WardenAltar || prefab == PowerAltar)) ||

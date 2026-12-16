@@ -71,6 +71,8 @@ internal static class Program
             Test("invasion inspection is independent of configuration and scheduler admission", InvasionInspection);
             Test("PoV repair rejects unsafe or conflicting admission without replacing work", PovRepairAdmission);
             Test("PoV repair completion does not consume or move the reset schedule", PovRepairSchedule);
+            Test("PoV results are available to a later admin for this session only", PovRepairStatus);
+            Test("PoV status reports individual failures and fits an RCON response", PovRepairPartialStatus);
             Test("reset and repair discard native regeneration snapshots before any execution", PovScanExclusion);
             Test("native scan cleanup failure releases admission and cannot break session teardown", PovScanFailure);
             Test("PoV repair cancels on authority session and subsystem changes", PovRepairCancellation);
@@ -945,6 +947,58 @@ internal static class Program
         HasReply(f.Request, "Completed. PoV repair");
         f.Net.Seconds = 24 * EnvMan.instance.m_dayLengthSec; Time.realtimeSinceStartup = 1; f.Tick();
         Equal(1, MaintenancePipeline.Created.Count, "repair moved original reset deadline");
+    }
+
+    private static void PovRepairStatus()
+    {
+        using var f = new Fixture(config => config.Set("Protection", "AlwaysProtectedPrefabs", "Player_tombstone,MyMarker"));
+        PathOfValheimRepair.Report = "BlackForest 7,6 restored\nSwamp 7,33 already present";
+        f.Plugin.HandleCommand(FreshWorldCommandAction.Pov, f.Request);
+        HasReply(f.Request, "freshworld status");
+        True(PathOfValheimRepair.ProtectedPrefabs.SequenceEqual(new[] { "Player_tombstone", "MyMarker" }),
+            "repair did not receive the host protection snapshot");
+        f.Tick();
+        var observer = new CommandRequestContext(f.Net, f.Net.Uid, "dedicated server console");
+        f.Plugin.HandleCommand(FreshWorldCommandAction.Status, observer);
+        HasReply(observer, "Completed. PoV repair");
+        HasReply(observer, PathOfValheimRepair.Report);
+        Equal(1, PathOfValheimRepair.Created, "reading status repeated repair");
+        observer.Authorized = false;
+        observer.Replies.Clear();
+        f.Plugin.HandleCommand(FreshWorldCommandAction.Status, observer);
+        HasReply(observer, "rejected");
+        True(!observer.Replies.Single().Contains("BlackForest"), "unauthorized status exposed site results");
+        var replacement = new ZNet { Uid = f.Net.Uid };
+        ZNet.instance = replacement;
+        f.Tick();
+        var next = new CommandRequestContext(replacement, replacement.Uid);
+        f.Plugin.HandleCommand(FreshWorldCommandAction.Status, next);
+        HasReply(next, "Idle");
+        True(!next.Replies.Single().Contains("BlackForest"), "previous host's results leaked into a new session");
+    }
+
+    private static void PovRepairPartialStatus()
+    {
+        using var f = new Fixture();
+        PathOfValheimRepair.FailedSite = true;
+        PathOfValheimRepair.Report = "Swamp 7,33 failed\n" + new string('x', 2200);
+        f.Plugin.HandleCommand(FreshWorldCommandAction.Pov, f.Request);
+        f.Tick();
+        True(f.Plugin.Logger.Messages.Any(line => line.StartsWith("WARN: Finished with failures.")), "failed site reported as success");
+        var observer = new CommandRequestContext(f.Net, f.Net.Uid);
+        f.Plugin.HandleCommand(FreshWorldCommandAction.Status, observer);
+        HasReply(observer, "Finished with failures. PoV repair");
+        HasReply(observer, "Swamp 7,33 failed");
+        HasReply(observer, "host log");
+        True(observer.Replies.Single().Length + "[FreshWorld] ".Length <= 1800, "RCON reply too long");
+        PathOfValheimRepair.Fail = true;
+        PathOfValheimRepair.Report = "";
+        f.Plugin.HandleCommand(FreshWorldCommandAction.Pov, f.Request);
+        f.Tick();
+        observer.Replies.Clear();
+        f.Plugin.HandleCommand(FreshWorldCommandAction.Status, observer);
+        HasReply(observer, "Stopped. injected repair failure");
+        True(!observer.Replies.Single().Contains("Swamp"), "stale site report after another run");
     }
 
     private static void PovRepairCancellation()

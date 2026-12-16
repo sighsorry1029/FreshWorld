@@ -172,10 +172,19 @@ namespace FreshWorld.Engine
     internal sealed class PathOfValheimRepair
     {
         public static int Created, Mutations, Disposals, HoldFrames;
-        public static bool MutateBeforeYield, Fail;
+        public static bool MutateBeforeYield, Fail, FailedSite;
+        public static string Report = "";
+        public static string[] ProtectedPrefabs = Array.Empty<string>();
         private readonly Action requireAuthority;
-        public PathOfValheimRepair(Action requireAuthority, Action<string> log) { Created++; this.requireAuthority = requireAuthority; }
+        public PathOfValheimRepair(Action requireAuthority, Action<string> log, IEnumerable<string>? protectedPrefabs = null)
+        {
+            Created++;
+            this.requireAuthority = requireAuthority;
+            ProtectedPrefabs = protectedPrefabs?.ToArray() ?? Array.Empty<string>();
+        }
         public string Summary => "PoV repair: restored=" + Mutations + ".";
+        public string HallsReport => Report;
+        public bool HasFailures => FailedSite;
         public IEnumerator Run()
         {
             try
@@ -189,7 +198,13 @@ namespace FreshWorld.Engine
             }
             finally { Disposals++; }
         }
-        public static void Reset() { Created = Mutations = Disposals = HoldFrames = 0; MutateBeforeYield = Fail = false; }
+        public static void Reset()
+        {
+            Created = Mutations = Disposals = HoldFrames = 0;
+            MutateBeforeYield = Fail = FailedSite = false;
+            Report = "";
+            ProtectedPrefabs = Array.Empty<string>();
+        }
     }
 
     internal static class JotunInvasionDiagnostics

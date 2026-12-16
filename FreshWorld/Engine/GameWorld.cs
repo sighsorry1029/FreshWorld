@@ -69,6 +69,10 @@ internal static class GameWorld
 
     public static IEnumerable<ZDO> AllZDOs() => ObjectsById(ZDOMan.instance).Values.ToArray();
 
+    // Entrance identity is world-wide. Snapshot only matches, never the whole world per repair.
+    internal static List<ZDO> SavedByPrefab(int prefab) =>
+        ObjectsById(ZDOMan.instance).Values.Where(obj => obj != null && obj.IsValid() && obj.GetPrefab() == prefab).ToList();
+
     // Local saved-sector lookup, including unloaded sectors. Queued deletions are being replaced
     // by this reset and must not suppress their replacements. No whole-world cache or scan.
     internal static bool HasRemainingPrefabNearZone(Vector2s zone, int prefab, float border)
