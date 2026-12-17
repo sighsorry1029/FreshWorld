@@ -7,7 +7,7 @@ internal enum FreshWorldCommandAction { Run, Status, Invasions, Pov }
 internal static class CommandSyntax
 {
     public const string Name = "freshworld";
-    public const string Usage = "freshworld — run the host cfg | freshworld status — show maintenance and the last PoV result | freshworld invasions — inspect Jotun invasions | freshworld pov — restore missing PoV altars and Halls entrances on generated land without a player visit.";
+    public const string Usage = "freshworld — run the host cfg | freshworld status — show maintenance and the last PoV result | freshworld invasions — inspect Jotun invasions | freshworld pov — restore missing PoV altars and Halls entrances. May replace a vanilla dungeon if nearby placement fails. Back up first.";
     public const int MaximumLength = 64;
 
     // Match the entire command token. Invalid arguments to our command must still be intercepted

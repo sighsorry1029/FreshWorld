@@ -4,7 +4,7 @@ Implemented on 2026-09-20. The earlier proposal was deferred; this document now 
 
 ## Distribution
 
-FreshWorld vendors the unchanged `valheim-1.0.7-r1` DLL in `FreshWorld/Libs/ServerSync.dll`. SHA-256: `b4dd786997f4e90d770f09ef3e9d64154754fe7e8edfb4841795751895b35846`. It was built against original Valheim 1.0.7 assemblies from upstream commit `c57c2aa54e07cdcc7630d6068699ea781622323e`, with fixes for the Everybody constant, administrator API, and initial peer/list message ordering. Provenance and MIT-0 license: `FreshWorld/Libs/README.md`, `third_party/ServerSync.LICENSE.txt`.
+FreshWorld embeds the unchanged `valheim-1.0.32-r2` build from `FreshWorld/Libs/ServerSync.dll`. See [the pinned build](../FreshWorld/Libs/README.md) for the upstream commit, SHA-256 and license. The login guard checks the V2 buffer and follows its PlayFab socket wrapper.
 
 ILRepack 2.0.44.1 merges and internalizes it into FreshWorld.dll, always starting from the compiler output in obj. Debug deployment and Release packaging run after merging. The final DLL has no external ServerSync reference. The existing five-file release package does not include a separate ServerSync plugin.
 

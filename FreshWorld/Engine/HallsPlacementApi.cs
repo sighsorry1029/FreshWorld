@@ -148,16 +148,20 @@ internal sealed class HallsPlacementApi : IHallsPlacement
     public bool Free(Vector3 point, float radius, float reach, bool wildOk) => free(point, radius, reach, wildOk);
     public bool LandFits(Vector3 point, float radius, float maxSlope, out float height) => landFits(point, radius, maxSlope, out height);
 
-    public bool Blocked(Vector3 point, float reach)
+    public bool HasPieces(Vector3 point)
     {
         pieces.Clear();
         Piece.GetAllPiecesInRadius(point, 14f, pieces);
-        return pieces.Count > 0 || builtOver(point, 20f) || obstructed(point, reach, true);
+        return pieces.Count > 0;
     }
 
-    public bool Fit(Vector3 point, Vector2s zone, Heightmap.Biome biome, float reach, Vector3 hint, out Vector3 at, out float yaw)
+    public bool Blocked(Vector3 point, float reach) =>
+        HasPieces(point) || builtOver(point, 20f) || obstructed(point, reach, true);
+
+    public bool Fit(Vector3 point, Vector2s? zone, Heightmap.Biome biome, float reach, Vector3? hint,
+        out Vector3 at, out float yaw, Vector2s? replacing = null, float maxShift = 9f)
     {
-        var spot = fit.Invoke(null, new object?[] { point, 9f, zone, biome, reach, hint, null, null });
+        var spot = fit.Invoke(null, new object?[] { point, maxShift, zone, biome, reach, hint, replacing, null });
         at = spot == null ? default : (Vector3)position.GetValue(spot)!;
         yaw = spot == null ? default : (float)heading.GetValue(spot)!;
         return spot != null;
@@ -171,12 +175,17 @@ internal sealed class HallsPlacementApi : IHallsPlacement
             throw new InvalidOperationException("Missing or incompatible PoV prefab: " + name);
     }
 
-    public void Spawn(Vector3 at, float yaw, Heightmap.Biome biome, Vector2s site)
+    public void ValidateSpawn()
     {
         CheckHooks();
         RequirePrefab(gatePrefab, "PoV_HallsGate", gatePrefab.DeclaringType!);
         RequirePrefab(pad, "PoV_HallsPad", typeof(TerrainModifier));
         RequirePrefab(edge, "PoV_HallsPadEdge", typeof(TerrainModifier));
+    }
+
+    public void Spawn(Vector3 at, float yaw, Heightmap.Biome biome, Vector2s site)
+    {
+        ValidateSpawn();
         if (spawn(at, yaw, biome, site, ZoneSystem.SpawnMode.Full, null) == null)
             throw new InvalidOperationException("PoV did not return a Halls entrance.");
     }

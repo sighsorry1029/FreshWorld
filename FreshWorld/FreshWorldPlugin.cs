@@ -21,7 +21,7 @@ namespace FreshWorld
     {
         public const string Author = "sighsorry";
         public const string ModName = "FreshWorld";
-        public const string ModVersion = "1.2.6";
+        public const string ModVersion = "1.2.7";
         public const string ModGUID = Author + "." + ModName;
         public const string PluginGuid = ModGUID;
         public const string PluginName = ModName;
@@ -446,7 +446,8 @@ namespace FreshWorld
                         }
                     });
                 lastPovResult = null;
-                context.Reply("Checking and restoring missing PoV Warden/Power altars and Halls entrances on generated land. No player visit required. Use freshworld status for results.");
+                context.Reply("Restoring missing PoV Warden/Power altars and Halls entrances on generated land. " +
+                    "If no nearby spot fits, this can replace the site's vanilla dungeon and its contents. Use freshworld status for results.");
             }
             catch (Exception error)
             {

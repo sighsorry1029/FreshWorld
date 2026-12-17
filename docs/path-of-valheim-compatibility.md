@@ -49,7 +49,9 @@ Source-linked tests exercise same-sector ground/native-sky deletion with PoV pre
 
 ## Restoring missing altars and Halls entrances
 
-Run `freshworld pov` from an authorized local host, server administrator client, or dedicated console/RCON. There is no additional `repair` argument. The operation is manual: neither automatic resets nor the plain `freshworld` command invoke it. PoV must be installed and ready on the host.
+**Back up the world first. The command can permanently replace a vanilla dungeon and its contents.**
+
+Run `freshworld pov` from an authorized local host, server administrator client, or dedicated console/RCON. No zone list or extra argument is needed. Scheduled resets and plain `freshworld` never run this repair. PoV must be installed and ready on the host.
 
 **Halls of Oaths on PoV 7.5.7.** Run the command once. It needs neither a prior `pt_halls respawn` nor a player near the site. RCON can return while work is still in progress. Use `freshworld status` to read progress or the last result in the current host session. The host log keeps the full list. The summary counts restored physical objects separately from repaired records. Each Halls result identifies the biome and original zone. Use the reported X/Z to locate a standing or restored gate.
 
@@ -61,9 +63,36 @@ The host compares PoV's saved sites with entrances in all saved sectors. If chan
 | A complete gate stands and only its placement record is missing | Restore the record through PoV without moving the gate. |
 | The original zone is generated and the gate is missing | Try PoV's normal search, then sample more points within 250 m. Temporarily load only generated terrain for promising candidates and repeat the fit checks. |
 | A placement is safe | PoV creates the gate under its original site ID, chooses the theme, variant and current encounter level, places four terrain pads, and updates the coordinate record. FreshWorld verifies the saved objects and record. |
-| No safe ground, ambiguous identity or incomplete gate | Report the problem. No forced overlap, deletion or second gate. |
+| No safe ground nearby | Check whether the site's own dungeon can be replaced. Report the reason if it cannot. |
+| Ambiguous identity or incomplete gate | Leave the site intact and report the conflict. |
 
 PoV's fit checks include the biome, nearby locations, terrain and other entrances. FreshWorld also checks the surrounding saved sectors for player builds, wards, tombstones and protected objects. It requires generated ground across a 22 m radius. A stale coordinate key can exclude nearby spots during PoV's fit check. FreshWorld keeps that key until PoV places a replacement. A successful repair can move the entrance away from an old map pin.
+
+### Reading a failed search
+
+`standing` and `restored` give the gate coordinates. A `search origin` is the center of the search, often a vanilla dungeon. An unexplored site's zone center is approximate. The total restored count includes altars.
+
+The host tries PoV's normal samples, then two staggered searches within 250 m. On loaded ground it can also try PoV's local fit. A failed search lists the last rejection for each distinct seed. Empty random draws are counted separately. The host log keeps the full report if RCON cuts it short.
+
+| Reason | What to check |
+| --- | --- |
+| Ungenerated, Footprint | A candidate or part of its 22 m area has no generated terrain. Exploring nearby land can help. |
+| Range, Terrain | Distance, zone boundary, water level or slope. |
+| PoVFree, Pieces, Obstructed | PoV clearance checks, nearby pieces or an obstruction at the fitted spot. |
+| PoVFit | PoV could not fit the entrance. Check the biome, nearby locations and other gates. |
+| Protected, Recheck | A protected object was nearby or the terrain changed during loading. |
+
+### When a map pin points to a vanilla dungeon
+
+PoV 7.5.7 often chooses an existing location as its search origin. It can take the place of an unbuilt Black Forest dungeon during initial generation. On generated land, PoV usually searches nearby. Until it records an entrance, the pin can mark the center of the assigned zone. Check the gate coordinates reported by `freshworld status`.
+
+### Automatic fallback during manual repair
+
+FreshWorld first searches within 250 m. Only a missing entrance assigned by PoV for late placement can trigger replacement. The saved site, biome, placed vanilla dungeon and its location proxy must agree. Eligible dungeons are burial chambers, troll caves, sunken crypts, frost caves and infested mines. Camps and fortresses stay intact.
+
+Move players away before running the command. FreshWorld checks nearby players, protected objects, overlapping locations and PoV's entrance fit before removal. It keeps the zone generated. It removes the surface objects within the original location radius, the vanilla sky interior in the anchor zone and the location record. PoV then creates the gate and pads under the same Halls site ID.
+
+The gate can shift up to 9 m within the old site to find dry ground. If preflight fails, the dungeon stays. If PoV fails to create a complete entrance after deletion, the command stops before replacing another dungeon. Partial changes can remain. Inspect the host log and restore your backup if needed. Keep a separate backup even though the command saves the world before repair.
 
 ### Record matching and older versions
 

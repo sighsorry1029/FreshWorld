@@ -23,8 +23,9 @@ internal sealed class ConfigSynchronization : IDisposable
     private static readonly FieldInfo Versions = AccessTools.Field(typeof(VersionCheck), "versionChecks");
     private static readonly FieldInfo VersionOwner = AccessTools.Field(typeof(VersionCheck), "ConfigSync");
     private static readonly FieldInfo RoutedHandlers = AccessTools.Field(typeof(ZRoutedRpc), "m_functions");
-    private static readonly Type LoginBuffer = typeof(ConfigSync).GetNestedType("SendConfigsAfterLogin", BindingFlags.NonPublic)!
-        .GetNestedType("BufferingSocket", BindingFlags.NonPublic)!;
+    private static readonly Type LoginPatch = typeof(ConfigSync).GetNestedType("SendConfigsAfterLoginV2", BindingFlags.NonPublic)!;
+    private static readonly Type LoginBuffer = LoginPatch.GetNestedType("BufferingSocket", BindingFlags.NonPublic)!;
+    private static readonly Type PlayFabBuffer = LoginPatch.GetNestedType("PlayFabPeerSocket", BindingFlags.NonPublic)!;
     private static readonly FieldInfo LoginFinished = AccessTools.Field(LoginBuffer, "finished");
     private static readonly Dictionary<Type, FieldInfo?> SocketWrappers = new();
 
@@ -274,7 +275,7 @@ internal sealed class ConfigSynchronization : IDisposable
                     }
                     if (!SocketWrappers.TryGetValue(type, out var original))
                     {
-                        original = AccessTools.Field(type, "Original");
+                        original = AccessTools.Field(type, type == PlayFabBuffer ? "buffer" : "Original");
                         if (original != null && !typeof(ISocket).IsAssignableFrom(original.FieldType)) original = null;
                         SocketWrappers.Add(type, original);
                     }

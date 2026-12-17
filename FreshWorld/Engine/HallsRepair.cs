@@ -14,8 +14,11 @@ internal interface IHallsPlacement
     Vector3? Ground(Vector3 anchor, float spread, float radius, int tries, System.Random rng, float maxSlope, float reach, bool wildOk);
     bool Free(Vector3 point, float radius, float reach, bool wildOk);
     bool LandFits(Vector3 point, float radius, float maxSlope, out float height);
+    bool HasPieces(Vector3 point);
     bool Blocked(Vector3 point, float reach);
-    bool Fit(Vector3 point, Vector2s zone, Heightmap.Biome biome, float reach, Vector3 hint, out Vector3 at, out float yaw);
+    bool Fit(Vector3 point, Vector2s? zone, Heightmap.Biome biome, float reach, Vector3? hint,
+        out Vector3 at, out float yaw, Vector2s? replacing = null, float maxShift = 9f);
+    void ValidateSpawn();
     void Spawn(Vector3 at, float yaw, Heightmap.Biome biome, Vector2s site);
     void SetKey(string line);
 }
@@ -56,8 +59,10 @@ internal sealed partial class PathOfValheimRepair
 
     private void Fail(HallSite site, string message)
     {
-        failed++;
-        Report(site, "failed: " + message);
+        // The RCON status reply is bounded. Keep failed sites ahead of unexplored ones.
+        var line = $"Halls {site.Biome} {site.Id} — failed: {message}";
+        hallResults.Insert(failed++, line);
+        log(line);
     }
 
     private static string Coordinates(Vector3 point) => FormattableString.Invariant($"X/Z=({point.x:0},{point.z:0})");
@@ -167,7 +172,7 @@ internal sealed partial class PathOfValheimRepair
             if (!GameWorld.IsGenerated(site.Zone))
             {
                 unexplored++;
-                Report(site, "unexplored near " + Coordinates(ZoneSystem.GetZonePos(site.Zone)) + ", left to PoV");
+                Report(site, "unexplored, zone center " + Coordinates(ZoneSystem.GetZonePos(site.Zone)) + ", left to PoV");
                 continue;
             }
             plan.Add(site);
@@ -229,7 +234,7 @@ internal sealed partial class PathOfValheimRepair
         yield return SearchHall(site);
     }
 
-    private void WriteHall(HallSite site, Vector3 at, float yaw)
+    private void WriteHall(HallSite site, Vector3 at, float yaw, string? replaced = null)
     {
         RequireWorld();
         if (network.IsSaving() || Time.timeScale <= 0f)
@@ -241,7 +246,9 @@ internal sealed partial class PathOfValheimRepair
         }
         catch (Exception ex)
         {
-            Fail(site, "PoV write interrupted, inspect before retrying: " + ex.GetBaseException().Message);
+            Fail(site, (replaced == null ? "" : replaced + " removed at " + Coordinates(at) + ". ") +
+                "PoV write interrupted, inspect before retrying: " + ex.GetBaseException().Message);
+            if (replaced != null) throw;
             return;
         }
         RequireWorld();
@@ -250,11 +257,15 @@ internal sealed partial class PathOfValheimRepair
             (site.Gate == null ? !CompleteSeat(gates[0]) : !ReferenceEquals(site.Gate, gates[0]) || !ExistingSeat(gates[0])) ||
             !ReadLines().Contains(KeyLine(site, gates[0])))
         {
-            Fail(site, "gate, pads or key unverified at " + Coordinates(at) + ", inspect before retrying");
+            Fail(site, (replaced == null ? "" : replaced + " removed. ") +
+                "gate, pads or key unverified at " + Coordinates(at) + ", inspect before retrying");
+            if (replaced != null)
+                throw new InvalidOperationException($"Halls {site.Id}: stopping after unverified replacement of {replaced}.");
             return;
         }
         if (site.Gate == null) restored++; else keysRestored++;
-        Report(site, (site.Gate == null ? "restored " : "record restored ") + Coordinates(at));
+        Report(site, (site.Gate == null ? "restored " : "record restored ") + Coordinates(at) +
+            (replaced == null ? "" : " (replaced " + replaced + ")"));
     }
 
     // PoV marks inspected older gates 3 or 4 when it leaves them standing without pads.
@@ -289,15 +300,16 @@ internal sealed partial class PathOfValheimRepair
             yield return placement.Ground(anchor, pass == 0 ? 45 + j * 5 : 60 + j * 10, pass == 2 ? 3.5f : 5,
                 pass == 0 ? 24 : 32, random, pass == 2 ? 2.2f : 1.6f, reach, pass == 2);
 
-        // Cover areas missed by random selection without relaxing PoV's fit/clearance tests.
-        for (var radius = 24; radius <= 250; radius += 16)
+        // Preserve the original sweep first. Only visit the intervening rings on a miss.
+        for (var pass = 0; pass < 2; pass++)
+        for (var radius = 24 + pass * 8; radius <= 250; radius += 16)
         {
             var steps = (int)Math.Ceiling(2 * Math.PI * radius / 16);
             for (var i = 0; i < steps; ++i)
             {
-                var angle = 2 * Math.PI * i / steps;
+                var angle = 2 * Math.PI * (i + pass * 0.5) / steps;
                 var seed = anchor + new Vector3(radius * (float)Math.Cos(angle), 0, radius * (float)Math.Sin(angle));
-                yield return GameWorld.IsGenerated(ZoneSystem.GetZone(seed)) ? seed : null;
+                yield return seed;
             }
         }
     }
@@ -305,23 +317,42 @@ internal sealed partial class PathOfValheimRepair
     private static bool InRange(Vector3 at, Vector3 anchor, float reach) =>
         Surface(at) && Flat(at, anchor) >= (reach + 5) * (reach + 5) && Flat(at, anchor) <= 250 * 250;
 
-    private bool Fit(HallSite site, Vector3 anchor, Vector3 seed, float reach, out Vector3 at, out float yaw)
+    // Only report the last failed stage per distinct sample. Ground() can also return
+    // no seed after a batch of random draws, so those misses are counted separately.
+    private enum Miss { None, Ungenerated, Range, Terrain, PoVFree, Pieces, PoVFit, Obstructed, Protected, Footprint, Recheck }
+
+    private Miss Fit(HallSite site, Vector3 anchor, Vector3 seed, float reach, out Vector3 at, out float yaw)
     {
         at = default;
         yaw = 0;
         var zone = ZoneSystem.GetZone(seed);
-        if (!GameWorld.IsGenerated(zone) || !InRange(seed, anchor, reach) ||
-            !placement.LandFits(seed, 3.5f, 2.2f, out var height) || !Finite(height)) return false;
+        if (!GameWorld.IsGenerated(zone)) return Miss.Ungenerated;
+        if (!InRange(seed, anchor, reach)) return Miss.Range;
+        if (!placement.LandFits(seed, 3.5f, 2.2f, out var height) || !Finite(height)) return Miss.Terrain;
         seed.y = height;
         var hint = seed - anchor;
         hint.y = 0;
-        return placement.Free(seed, 3.5f, reach, true) && !placement.Blocked(seed, reach) &&
-            placement.Fit(seed, zone, site.Biome, reach, hint, out at, out yaw) && Finite(yaw) &&
-            InRange(at, anchor, reach) && ZoneSystem.GetZone(at) == zone && !placement.Blocked(at, reach) &&
-            ClearFootprint(at, reach);
+        if (!placement.Free(seed, 3.5f, reach, true)) return Miss.PoVFree;
+        if (placement.HasPieces(seed)) return Miss.Pieces;
+        // PoV shifts the seat by up to 9 m. Check its full clearance at the final
+        // position. Loaded terrain also supports PoV's alternate, non-grid fit.
+        var result = TrySeat(zone, out at, out yaw);
+        if (result == Miss.None || !zones.IsZoneLoaded(zone)) return result;
+        return TrySeat(null, out at, out yaw);
+
+        Miss TrySeat(Vector2s? grid, out Vector3 point, out float rotation)
+        {
+            if (!placement.Fit(seed, grid, site.Biome, reach, hint, out point, out rotation) || !Finite(rotation))
+                return Miss.PoVFit;
+            if (!InRange(point, anchor, reach) || ZoneSystem.GetZone(point) != zone) return Miss.Range;
+            if (placement.Blocked(point, reach)) return Miss.Obstructed;
+            if (EntranceBlocker(point, reach) != null) return Miss.Protected;
+            if (!Footprint(point).All(GameWorld.IsGenerated)) return Miss.Footprint;
+            return Miss.None;
+        }
     }
 
-    private bool ClearFootprint(Vector3 at, float reach)
+    private ZDO? EntranceBlocker(Vector3 at, float reach)
     {
         var zone = ZoneSystem.GetZone(at);
         // Includes inactive neighbors. PoV clears wild objects along the approach and
@@ -337,10 +368,10 @@ internal sealed partial class PathOfValheimRepair
                 if (Flat(obj.GetPosition(), at) > range * range) continue;
                 if (obj.GetLong(ZDOVars.s_creator) != 0 || id == Ward || protectedIds.Contains(id) ||
                     PathOfValheimProtection.IsEntranceObstacle(id) || JotunInvasionProtection.IsProtectedObject(obj) ||
-                    EpicLootProtection.IsProtectedObject(obj, true, true)) return false;
+                    EpicLootProtection.IsProtectedObject(obj, true, true)) return obj;
             }
         }
-        return true;
+        return null;
     }
 
     private static IEnumerable<Vector2s> Footprint(Vector3 at)
@@ -371,22 +402,34 @@ internal sealed partial class PathOfValheimRepair
         var loads = 0;
         var visited = new HashSet<(int, int)>();
         var touched = new HashSet<Vector2s>();
+        var rejected = new int[(int)Miss.Recheck + 1];
+        var emptyDraws = 0;
+        string Diagnostic()
+        {
+            var counts = Enumerable.Range(1, rejected.Length - 1).Where(i => rejected[i] > 0)
+                .Select(i => $"{(Miss)i}={rejected[i]}");
+            return $"search origin {Coordinates(anchor)}, seeds={visited.Count}, empty draws={emptyDraws}, " +
+                string.Join(", ", counts);
+        }
         try
         {
             foreach (var point in Samples(site, anchor, reach))
             {
-                if (++samples >= 12 || frame.ElapsedMilliseconds >= 4)
+                if (samples >= 12 || frame.ElapsedMilliseconds >= 4)
                 {
                     yield return null;
                     yield return WaitForWorld();
                     samples = 0;
                     frame.Restart();
                 }
-                if (point is not Vector3 seed || !Surface(seed) ||
-                    !visited.Add(((int)Math.Round(seed.x), (int)Math.Round(seed.z))) ||
-                    !Fit(site, anchor, seed, reach, out var at, out _)) continue;
+                if (point is not Vector3 seed || !Surface(seed)) { emptyDraws++; samples++; continue; }
+                if (!visited.Add(((int)Math.Round(seed.x), (int)Math.Round(seed.z)))) continue;
+                var miss = Fit(site, anchor, seed, reach, out var at, out _);
+                // Empty sectors need just a set lookup. Keep the frame time cap, but
+                // reserve the sample budget for work that actually queries terrain.
+                if (miss != Miss.Ungenerated) samples++;
+                if (miss != Miss.None) { rejected[(int)miss]++; continue; }
                 var cells = Footprint(at).ToArray();
-                if (!cells.All(GameWorld.IsGenerated)) continue;
                 if (++loads > 12) break;
                 var timer = Stopwatch.StartNew();
                 while (!cells.All(zones.IsZoneLoaded))
@@ -394,7 +437,7 @@ internal sealed partial class PathOfValheimRepair
                     yield return WaitForWorld();
                     if (timer.Elapsed.TotalSeconds >= 15 || !cells.All(GameWorld.IsGenerated))
                     {
-                        Fail(site, "terrain not ready near " + Coordinates(at));
+                        Fail(site, "terrain not ready near " + Coordinates(at) + ". " + Diagnostic());
                         yield break;
                     }
                     foreach (var cell in cells)
@@ -409,8 +452,12 @@ internal sealed partial class PathOfValheimRepair
                 }
                 yield return WaitForWorld();
                 // Refit on loaded terrain and never poke a new sector based on a stale fit.
-                if (!Fit(site, anchor, seed, reach, out at, out var yaw) ||
-                    !Footprint(at).All(zone => GameWorld.IsGenerated(zone) && zones.IsZoneLoaded(zone))) continue;
+                miss = Fit(site, anchor, seed, reach, out at, out var yaw);
+                if (miss != Miss.None || !Footprint(at).All(zone => GameWorld.IsGenerated(zone) && zones.IsZoneLoaded(zone)))
+                {
+                    rejected[(int)(miss == Miss.None ? Miss.Recheck : miss)]++;
+                    continue;
+                }
                 if (!StillMissing(site)) yield break;
                 if (Flat(Anchor(site), anchor) > 0.01)
                 {
@@ -420,9 +467,13 @@ internal sealed partial class PathOfValheimRepair
                 WriteHall(site, at, yaw);
                 yield break;
             }
-            if (StillMissing(site))
-                Fail(site, (loads > 12 ? "terrain retry limit reached near " : "no safe generated ground found within 250m of ") +
-                    Coordinates(anchor));
+            if (!StillMissing(site)) yield break;
+            if (loads > 12) Fail(site, "terrain retry limit reached. " + Diagnostic());
+            // Only PoV's late placement mode searches beside an existing dungeon.
+            // Free ground (0) and first-generation replacement (1) do not authorize removal.
+            else if (site.Mode == 2)
+                yield return ReplaceDungeon(site, anchor, reach, touched, Diagnostic());
+            else Fail(site, "no safe generated ground within 250m. " + Diagnostic());
         }
         finally
         {

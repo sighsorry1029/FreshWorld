@@ -33,14 +33,22 @@ internal sealed class HallsPlacementStub : IHallsPlacement
         height = WorldGenerator.instance.GetHeight(point.x, point.z);
         return true;
     }
+    public bool HasPieces(Vector3 point) => false;
     public bool Blocked(Vector3 point, float reach) => Obstructed(point);
-    public bool Fit(Vector3 point, Vector2s zone, Heightmap.Biome biome, float reach,
-        Vector3 hint, out Vector3 at, out float yaw)
+    public bool LoadedOnly, RejectReplacement, WetCenter;
+    public void ValidateSpawn() { }
+    public bool Fit(Vector3 point, Vector2s? zone, Heightmap.Biome biome, float reach,
+        Vector3? hint, out Vector3 at, out float yaw, Vector2s? replacing = null, float maxShift = 9f)
     {
         OnFit?.Invoke();
         at = point;
         yaw = 45;
-        return !Obstructed(point);
+        if (replacing.HasValue)
+        {
+            if (WetCenter) at.x += 3;
+            return !RejectReplacement && zone == replacing && (!WetCenter || maxShift >= 3);
+        }
+        return (!LoadedOnly || !zone.HasValue) && !Obstructed(point);
     }
 
     public ZDO AddEntrance(Vector2s site, Heightmap.Biome biome, Vector3 at, int level = 37, float yaw = 45)

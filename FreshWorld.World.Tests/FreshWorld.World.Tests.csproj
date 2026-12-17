@@ -23,6 +23,8 @@
     <Compile Include="../FreshWorld/Engine/PathOfValheimDungeons.cs" Link="Production/PathOfValheimDungeons.cs" />
     <Compile Include="../FreshWorld/Engine/PathOfValheimRepair.cs" Link="Production/PathOfValheimRepair.cs" />
     <Compile Include="../FreshWorld/Engine/HallsRepair.cs" Link="Production/HallsRepair.cs" />
+    <Compile Include="../FreshWorld/Engine/HallsReplacement.cs" Link="Production/HallsReplacement.cs" />
+    <Compile Include="../FreshWorld/Engine/LocationFootprint.cs" Link="Production/LocationFootprint.cs" />
     <Compile Include="../FreshWorld/Engine/ResetZones.cs" Link="Production/ResetZones.cs" />
     <Compile Include="../FreshWorld/Engine/BaseProtection.cs" Link="Production/BaseProtection.cs" />
     <Compile Include="../FreshWorld/Configuration/FreshWorldConfig.cs" Link="Production/FreshWorldConfig.cs" />

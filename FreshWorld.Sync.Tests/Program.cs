@@ -322,15 +322,23 @@ public static class Program
         ZRoutedRpc.instance.Register<ZPackage>("sighsorry.FreshWorld ConfigSync", (_, __) => { });
         peer.m_rpc.Register<ZPackage>("sighsorry.FreshWorld ConfigSync", (_, __) => { });
         var rpcKey = "sighsorry.FreshWorld ConfigSync".GetStableHashCode();
-        var loginBufferType = syncType.GetNestedType("SendConfigsAfterLogin", BindingFlags.NonPublic)!
-            .GetNestedType("BufferingSocket", BindingFlags.NonPublic)!;
+        var login = syncType.GetNestedType("SendConfigsAfterLoginV2", BindingFlags.NonPublic)!;
+        var loginBufferType = login.GetNestedType("BufferingSocket", BindingFlags.NonPublic)!;
         var loginBuffer = FormatterServices.GetUninitializedObject(loginBufferType);
         bool PendingLogin() => (bool)adapterType.GetProperty("HasPendingLogin", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(adapter)!;
         Set(typeof(ZRpc), peer.m_rpc, "m_socket", loginBuffer);
         Require(PendingLogin(), "Active ServerSync login was not detected.");
         Set(typeof(ZRpc), peer.m_rpc, "m_socket", new WrappedSocket((ISocket)loginBuffer));
         Require(PendingLogin(), "Another socket wrapper hid the active ServerSync login.");
+        var bridgeType = login.GetNestedType("PlayFabPeerSocket", BindingFlags.NonPublic)!;
+        var bridge = FormatterServices.GetUninitializedObject(bridgeType);
+        GC.SuppressFinalize(bridge);
+        Set(bridgeType, bridge, "buffer", loginBuffer);
+        Set(typeof(ZRpc), peer.m_rpc, "m_socket", bridge);
+        Require(PendingLogin(), "The PlayFab adapter hid the active ServerSync login.");
         Set(loginBufferType, loginBuffer, "finished", true);
+        Require(!PendingLogin(), "The PlayFab adapter hid a completed login.");
+        Set(typeof(ZRpc), peer.m_rpc, "m_socket", new WrappedSocket((ISocket)loginBuffer));
         Require(!PendingLogin(), "Finished ServerSync login still blocks disposal.");
         Set(typeof(ZRpc), peer.m_rpc, "m_socket", socket);
         Require(PendingLogin(), "Opaque foreign socket should defer live registration removal.");

@@ -48,6 +48,12 @@ var tests = new (string Name, Action Body)[]
     ("PoV Halls respects inactive wards, player builds, tombstones and configured protection", HallsProtected),
     ("PoV Halls keeps the whole seat on generated terrain and reuses existing loads", HallsFootprint),
     ("PoV Halls sweeps generated land if ordinary PoV samples yield no candidate", HallsSweep),
+    ("PoV Halls uses the loaded seat and reports blocked candidates", HallsLoaded),
+    ("PoV Halls automatically replaces the assigned dungeon only after nearby placement fails", HallsReplace),
+    ("PoV Halls never replaces a dungeon for a different, free or first-generation site", HallsWrongSite),
+    ("PoV Halls can move off a wet dungeon center within the existing location", HallsWetCenter),
+    ("PoV Halls keeps the original dungeon on failed preflight or changed state", HallsReplaceDenied),
+    ("PoV Halls aborts the batch on an unverified replacement after deletion", HallsReplaceInterrupted),
     ("PoV Halls reports blocked sites and incomplete seats without duplicate attempts", HallsPlacementFailure),
     ("PoV Halls rechecks the site and gate after save and terrain callbacks", HallsRaces),
     ("PoV Halls releases its temporary loads on cancellation", HallsCancel),
@@ -1390,7 +1396,7 @@ static void RegisterPovPrefabs(params string[] names)
 {
     foreach (var name in names)
     {
-        var prefab = new GameObject(); prefab.AddComponent(new ZNetView(new ZDO(0, name, new())));
+        var prefab = new GameObject { name = name }; prefab.AddComponent(new ZNetView(new ZDO(0, name, new())));
         ZNetScene.instance.RegisterPrefab(name, prefab);
     }
 }
@@ -1678,6 +1684,118 @@ static void HallsSweep()
     var gate = GameWorld.AllZDOs().Single(z => z.GetPrefab() == "PoV_HallsGate".GetStableHashCode());
     Equal(new Vector2s(11, 6), ZoneSystem.GetZone(gate.GetPosition()));
     True(!GameWorld.IsGenerated(new(9, 6)) && !GameWorld.IsGenerated(new(10, 6)));
+}
+
+static void HallsLoaded()
+{
+    var api = PrepareHalls(); GenerateHallsArea();
+    api.LoadedOnly = true;
+    ZoneSystem.instance.AddRoot(new(8, 6));
+    var result = RunHalls();
+    True(!result.HasFailures && api.Spawns == 1);
+    Reset();
+    api = PrepareHalls("2_2_2_2.7_6_8_2"); GenerateHallsArea();
+    api.Obstructed = _ => true;
+    result = RunHalls();
+    True(result.HallsReport.StartsWith("Halls BlackForest 7_6") && result.HallsReport.Contains("search origin") &&
+        result.HallsReport.Contains("PoVFree=") && result.HallsReport.Contains("Ungenerated="));
+}
+
+static (HallsPlacementStub Api, ZDO Proxy, ZDO Sky, ZDO Outside) VanillaSite(string sites = "7_6_8_2")
+{
+    var api = PrepareHalls(sites); GenerateHallsArea();
+    api.Obstructed = _ => true;
+    var zone = ZoneSystem.instance.m_locationInstances[new(7, 6)];
+    zone.m_location.m_prefab.name = "Crypt3"; zone.m_location.m_exteriorRadius = 11;
+    var proxy = new ZDO(1, "LocationProxy", zone.m_position) { Persistent = true };
+    proxy.Set("location".GetStableHashCode(), "Crypt3".GetStableHashCode());
+    var sky = new ZDO(2, "DungeonGenerator", new(469, 5000, 384));
+    var outside = new ZDO(3, "Rock", new(477, 78, 384));
+    foreach (var obj in new[] { proxy, sky, outside }) ZDOMan.instance.Add(obj);
+    return (api, proxy, sky, outside);
+}
+
+static void HallsReplace()
+{
+    var (api, proxy, sky, outside) = VanillaSite();
+    var zs = ZoneSystem.instance;
+    var cached = zs.m_locationInstances[new(7, 6)];
+    cached.m_placed = false;
+    var other = cached;
+    other.m_position = new(1280, 0, 960);
+    zs.m_locationIDCache[1] = [cached, other];
+    zs.m_locationGroupCache["crypt"] = [cached];
+    zs.m_locationMaxGroupCache["crypt"] = [cached];
+    True(RunHalls().HallsReport.Contains("replaced Crypt3"));
+    True(!proxy.Valid && !sky.Valid && outside.Valid && GameWorld.IsGenerated(new(7, 6)));
+    True(!ZoneSystem.instance.m_locationInstances.ContainsKey(new(7, 6)));
+    True(zs.m_locationIDCache[1].Single().m_position.x == 1280 &&
+        zs.m_locationGroupCache["crypt"].Count == 0 && zs.m_locationMaxGroupCache["crypt"].Count == 0);
+    True(RunHalls().HallsReport.Contains("standing") && api.Spawns == 1);
+    Reset();
+    (api, proxy, sky, outside) = VanillaSite();
+    api.Obstructed = _ => false;
+    True(!RunHalls().HasFailures && api.Spawns == 1 && proxy.Valid && sky.Valid);
+}
+
+static void HallsWrongSite()
+{
+    foreach (var row in new[] { "8_6_8_2", "7_6_8_0", "7_6_8_1", "7_6_2_2", "7_6_8_2.7_6_8_2" })
+    {
+        Reset();
+        var (api, proxy, sky, outside) = VanillaSite(row);
+        RunHalls();
+        True(proxy.Valid && sky.Valid && outside.Valid && api.Spawns == 0 &&
+            ZoneSystem.instance.m_locationInstances.ContainsKey(new(7, 6)));
+    }
+}
+
+static void HallsWetCenter()
+{
+    var (api, proxy, sky, outside) = VanillaSite();
+    api.WetCenter = true;
+    True(RunHalls().HallsReport.Contains("replaced Crypt3") && !proxy.Valid && !sky.Valid && outside.Valid);
+    var gate = GameWorld.AllZDOs().Single(z => z.GetPrefab() == "PoV_HallsGate".GetStableHashCode());
+    Equal(451f, gate.GetPosition().x);
+}
+
+static void HallsReplaceInterrupted()
+{
+    var (api, proxy, sky, outside) = VanillaSite();
+    api.OmitEdge = true;
+    var (result, error) = RepairPov();
+    True(error is InvalidOperationException && error.Message.Contains("unverified replacement"));
+    True(!proxy.Valid && !sky.Valid && outside.Valid && result!.HallsReport.Contains("Crypt3 removed"));
+    True(RunHalls().HasFailures && api.Spawns == 1);
+}
+
+static void HallsReplaceDenied()
+{
+    foreach (var reason in new[] { "seat", "proxy", "sky proxy", "building", "tombstone", "location", "session", "site", "overlap", "player", "altar" })
+    {
+        Reset();
+        var (api, proxy, sky, outside) = VanillaSite();
+        switch (reason)
+        {
+            case "seat": api.RejectReplacement = true; break;
+            case "proxy": proxy.Ints.Clear(); break;
+            case "sky proxy": proxy.SetPosition(new(448, 5000, 384)); break;
+            case "overlap": ZoneSystem.instance.m_locationInstances[new(9, 6)] = new()
+                { m_location = new() { m_exteriorRadius = 124 }, m_position = new(576, 0, 384) }; break;
+            case "building": outside.Creator = 10; break;
+            case "player": ZNet.instance.Peers.Add(new() { m_refPos = new(512, 30, 384) }); break;
+            case "altar": ZDOMan.instance.Add(new ZDO(4, "PT_PowerAltar", proxy.GetPosition())); break;
+            case "tombstone": ZDOMan.instance.Add(new ZDO(4, "Player_tombstone", proxy.GetPosition())); break;
+            case "session": ZDOMan.instance.Add(new ZDO(4, "PoV_HallMapSession", sky.GetPosition())); break;
+            case "location": ZoneSystem.instance.m_locationInstances[new(7, 6)].m_location.m_prefab.name = "Other"; break;
+            case "site": api.OnFit = () => PassiveTree.WorldKeys.Records.Add("pov_hallsgone 7_6_8"); break;
+        }
+        var result = RunHalls();
+        True((result.HasFailures || reason == "site") && proxy.Valid && sky.Valid && outside.Valid);
+        if (reason == "altar") True(result.HallsReport.Contains("protected PT_PowerAltar"));
+        if (reason == "player") True(result.HallsReport.Contains("player nearby"));
+        True(api.Spawns == 0 && api.KeyWrites == 0 && ZoneSystem.instance.m_locationInstances.ContainsKey(new(7, 6)));
+    }
 }
 
 static void HallsPlacementFailure()

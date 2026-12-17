@@ -67,7 +67,7 @@ Players protect their zone and its eight neighbors from direct resets. Once reco
 ## Compatibility
 
 - **Epic Loot** treasure hunts are protected by default. Enable `EpicLootBountyProtection` to protect bounties too.
-- **Path of Valheiman** altars, active Blight objectives, Halls dungeons, merchants, and active treasure caches are protected by default. Run `freshworld pov` once to find and restore missing Warden and Power altars and Halls entrances. On PoV 7.5.7 the host can restore entrances on generated land without a player nearby. Use `freshworld status` to check the result. [Recovery guide](https://github.com/sighsorry1029/FreshWorld/blob/main/docs/path-of-valheim-compatibility.md)
+- **Path of Valheiman** altars, active Blight objectives, Halls dungeons, merchants, and active treasure caches are protected by default. **Back up your world before running `freshworld pov`.** This command restores missing Warden and Power altars and Halls entrances. If no nearby spot fits, it can permanently replace the site's vanilla dungeon and its contents. Use `freshworld status` for coordinates and failures. [Recovery guide](https://github.com/sighsorry1029/FreshWorld/blob/main/docs/path-of-valheim-compatibility.md)
 - **Odin's Hollow** sky dungeons reset with their entrance. Clearing a sky dungeon preserves the ground below neighboring zones.
 - **Expand World Data** vegetation keeps its custom placement settings. Use one prefab per entry for resources FreshWorld should restore individually.
 - **Upgrade World** is optional. If its save patches conflict with FreshWorld, `freshworld status` reports why maintenance is disabled.

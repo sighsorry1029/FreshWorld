@@ -252,6 +252,8 @@ public class ZoneSystem
     private Dictionary<Vector2s, List<ZDO>> m_loadingObjectsInZones = new();
     private readonly HashSet<Vector2s> _loaded = new();
     public Dictionary<Vector2s, LocationInstance> m_locationInstances = new();
+    public Dictionary<int, List<LocationInstance>> m_locationIDCache = new();
+    public Dictionary<string, List<LocationInstance>> m_locationGroupCache = new(), m_locationMaxGroupCache = new();
     private readonly Dictionary<int, ZoneLocation> m_locationsByHash = new();
     public void AddLocation(ZoneLocation definition)
     {
@@ -262,7 +264,7 @@ public class ZoneSystem
     public GameObject m_locationProxyPrefab = new() { name = "LocationProxy" };
     public int Pokes;
     public Action<Vector2s>? OnPoke;
-    public class ZoneLocation { public LocationPrefab m_prefab = new(); }
+    public class ZoneLocation { public LocationPrefab m_prefab = new(); public float m_exteriorRadius; }
     public class LocationPrefab
     {
         public string? CachedName { get; private set; }
@@ -276,7 +278,7 @@ public class ZoneSystem
         public void LoadAsync() { }
         public void Release() { }
     }
-    public struct LocationInstance { public bool m_placed; public Vector3 m_position; public ZoneLocation? m_location; }
+    public struct LocationInstance { public bool m_placed; public Vector3 m_position; public ZoneLocation m_location; }
     public bool IsZoneLoaded(Vector2s zone) => m_zones.ContainsKey(zone) && _loaded.Contains(zone) &&
         !m_loadingObjectsInZones.ContainsKey(zone);
     public static Vector2s GetZone(Vector3 position) => new(

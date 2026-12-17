@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.7
+
+- **Back up your world before running `freshworld pov`.** The command checks more spots within 250 m of a missing Halls entrance. If none fit, it can permanently replace the vanilla dungeon at that site and remove its contents. No zone list is needed. Scheduled resets and plain `freshworld` never use this fallback.
+- Replacement skips sites with nearby players, protected objects or overlapping locations. If PoV fails to create a complete entrance after removal, the command stops before replacing another dungeon.
+- `freshworld status` now lists failed sites first and explains why placement failed. When a protected object blocks replacement, the report includes its name or prefab ID and coordinates.
+- Updated the embedded ServerSync library for Valheim 1.0.32 and improved checks for pending logins.
+
 ## 1.2.6
 
 - On Path of Valheiman 7.5.7, run `freshworld pov` once to find and restore missing Halls of Oaths entrances on generated land. No player needs to visit the site. PoV places the entrance and its terrain pads at a safe spot within 250 m of the original site.
