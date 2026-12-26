@@ -38,7 +38,7 @@ internal static class ConfigPresentationRegressions
         var expected = new[]
         {
             ("General", new[] { "Enabled", "AutomaticResetPercent", "Mode", "GameDayInterval", "DailyTimes" }, 300),
-            ("Reset", new[] { "Zones", "Resources", "TerrainResourceIds", "ResourceTerrainRadius", "ResourceIds", "Locations", "LocationIds", "LocationResetRadii" }, 200),
+            ("Reset", new[] { "Zones", "Resources", "TerrainResourceIds", "ResourceTerrainRadius", "ResourceIds", "Locations", "LocationIds", "LocationResetRadii", "Sites", "SiteIds" }, 200),
             ("Protection", new[] { "ZoneSafeZones", "ResourceSafeZones", "ResourceExcludedZones", "LocationSafeZones", "AlwaysProtectedPrefabs", "PieceBlacklist" }, 100),
             ("EpicLoot", new[] { "EpicLootProtection", "EpicLootBountyProtection" }, 75),
             ("Path of Valheiman", new[] { "AltarProtection", "BlightProtection", "DungeonProtection", "MerchantProtection", "TreasureProtection", "AzuriteVegetation", "RunicVeinVegetation" }, 50)
@@ -50,7 +50,7 @@ internal static class ConfigPresentationRegressions
             Require(entries.All(entry => Metadata(entry).CategoryOrder == categoryOrder && entry.Description.AcceptableValues == null), section + " metadata");
         }
         Require(Metadata(file.Get("General", "Enabled")).DispName == "Automatic Runs", "Display name must not rename the cfg key.");
-        Require(file.BoundKeys.Count() == 28, "Unexpected settings.");
+        Require(file.BoundKeys.Count() == 30, "Unexpected settings.");
     }
 
     private static void DrawWithoutEdits()

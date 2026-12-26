@@ -114,7 +114,7 @@ public static class Program
         Require(((Array)Call(versionType, null, "GetFailedServer", new ZRpc(new TestSocket("Steam_222")))!).Length == 0,
             "The server requires an unmodded peer to complete FreshWorld's version handshake.");
         Require((bool)syncType.GetProperty("IsLocked")!.GetValue(sync)!, "Administrator-only policy is not fixed.");
-        Require(file.Count == 28, "Integration did not register the expected config keys.");
+        Require(file.Count == 30, "Integration did not register the expected config keys.");
         var broadcast = AccessTools.Method(syncType, "Broadcast", new[] { typeof(long), typeof(ConfigEntryBase[]) });
         // Capture server sends without invoking Unity coroutines; run the real client-send prefix separately.
         harmony.Patch(broadcast, prefix: new HarmonyMethod(typeof(Program), nameof(RecordBroadcast)) { priority = Priority.Last });
@@ -160,6 +160,13 @@ public static class Program
         Reject(Edit(zone, "3")); Reject(Edit(radius, "NaN")); Reject(Edit(mode, "ManualOnly"));
         Reject(Edit(zone, "0"));
         var locationRadii = file[new ConfigDefinition("Reset", "LocationResetRadii")];
+        var sites = file[new ConfigDefinition("Reset", "Sites")];
+        var siteIds = file[new ConfigDefinition("Reset", "SiteIds")];
+        Require(sites.GetSerializedValue() == "false" && siteIds.GetSerializedValue() == "", "Site defaults changed.");
+        Call(adapterType, adapter, "ValidateEdit", Edit(sites, "true"));
+        Call(adapterType, adapter, "ValidateEdit", Edit(siteIds, "CO_Wreck,PlainsShore"));
+        Reject(Edit(siteIds, "CO_*"));
+        Reject(Edit(sites, "yes"));
         Call(adapterType, adapter, "ValidateEdit", Edit(locationRadii, "MWL_AshlandsFort4=40,Test:dark=60"));
         Require(locationRadii.GetSerializedValue() == "MWL_AshlandsFort4=40", "Remote radius validation changed the live map.");
         Reject(Edit(locationRadii, "MWL_AshlandsFort4=NaN"));

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.8
+
+- **Back up your world before resetting sites.** Regular zone and location resets now protect CustomOcean and NewWorld sites even when `Sites` is disabled.
+- Enable `Sites` to reset existing sites, and use `SiteIds` to limit which sites are included. Site resets are off by default, require providers with Site V1 support and respect zone protection.
+
 ## 1.2.7
 
 - **Back up your world before running `freshworld pov`.** The command checks more spots within 250 m of a missing Halls entrance. If none fit, it can permanently replace the vanilla dungeon at that site and remove its contents. No zone list is needed. Scheduled resets and plain `freshworld` never use this fallback.

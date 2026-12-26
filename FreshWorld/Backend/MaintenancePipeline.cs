@@ -40,6 +40,7 @@ internal sealed class MaintenancePipeline
     private readonly Dictionary<Vector2s, HashSet<Vector2s>> _locationZoneGroups = new();
     private readonly Dictionary<Vector2s, Vector2s> _locationGroupAnchors = new();
     private readonly HashSet<Vector2s> _completedZoneResets = new();
+    private readonly SiteResetPlan _sites = new();
     private readonly HashSet<Vector2s> _residualZones = new();
     private int _residualUnits;
     private readonly Dictionary<ZoneSystem.ZoneLocation, LocationMetadataFallback> _metadataFallbacks = new();
@@ -106,6 +107,9 @@ internal sealed class MaintenancePipeline
             var protectedZones = ProtectedSnapshot(_options.ZoneSafeZones, generated);
             var epicLootZones = _epicLoot.Capture();
             var alwaysProtectedZones = CaptureWorldProtection();
+            _sites.Capture(generated, _options.SitesEnabled, _options.SiteIds, _log, _warn);
+            if (_sites.Reserved.Count > 0)
+                _log($"Site plan: {_sites.Reserved.Count} sectors reserved from whole-zone and location resets.");
             var invasionZones = _invasions.ZoneCount;
             _log($"Maintenance plan: {generated.Count} generated zones; {protectedZones.Count} protected by base markers; {_playerZones.Count} observed player zones with 3x3 protection; {epicLootZones} EpicLoot zones with 1x1 protection; {invasionZones} Jotun objective zones with 1x1 protection; {alwaysProtectedZones} zones protected by AlwaysProtectedPrefabs or Path of Valheiman objectives.");
 
@@ -121,6 +125,7 @@ internal sealed class MaintenancePipeline
                 var candidates = _selectedZones == null ? generated : new HashSet<Vector2s>(generated);
                 if (_selectedZones != null) candidates.IntersectWith(_selectedZones);
                 candidates.ExceptWith(_reservedLocationZones);
+                candidates.ExceptWith(_sites.Reserved);
                 candidates.UnionWith(_locationZoneGroups.Keys.Where(anchor => _selectedZones == null || _selectedZones.Contains(anchor)));
                 var operation = new TrackedResetZones(_log, args, candidates,
                     zone => _locationZoneGroups.TryGetValue(zone, out var group)
@@ -174,7 +179,7 @@ internal sealed class MaintenancePipeline
                     var args = Parameters(safeZones);
                     args.LocationFootprints = _locationFootprints;
                     args.CanResetTerrain = CanResetTerrain;
-                    args.CanDeleteObject = zdo => !ExcludedForRun(ZoneSystem.GetZone(zdo.GetPosition()));
+                    args.CanDeleteObject = zdo => !SiteResetPlan.Tagged(zdo) && !ExcludedForRun(ZoneSystem.GetZone(zdo.GetPosition()));
                     if (safeZones == 0)
                         _warn("LocationSafeZones=0: configured locations may remove player pieces inside their reset area.");
                     yield return Execute("Location reset", new TrackedRegenerateLocations(_log, ids, args,
@@ -183,6 +188,9 @@ internal sealed class MaintenancePipeline
                           frameBudgetMilliseconds: _options.FrameBudgetMilliseconds, warn: _warn));
                 }
             }
+
+            if (_options.SitesEnabled)
+                yield return ResetSites(protectedZones);
 
             // Subsequent persistence is owned by the game's normal saves, not another forced save.
         }
@@ -206,6 +214,51 @@ internal sealed class MaintenancePipeline
         _residualUnits++;
     }
 
+    private bool CanResetSiteSector(Vector2s zone, HashSet<Vector2s> initialProtection) =>
+        !_completedZoneResets.Contains(zone) && !GameWorld.HasPendingZoneLoad(zone) &&
+        (!GameWorld.TryGetRoot(zone, out _) || _zones.IsZoneLoaded(zone)) &&
+        CanResetZone(zone, _options.ZoneSafeZones, initialProtection, allowSite: true);
+
+    private IEnumerator ResetSites(HashSet<Vector2s> initialProtection)
+    {
+        yield return WaitUntilUnpaused();
+        RequireWorld();
+        ValidatePlanningExclusions(force: true);
+        BaseProtection.InvalidateCache();
+        var args = Parameters(_options.ZoneSafeZones);
+        var lease = MaintenanceGate.CurrentLease;
+        bool Allowed(Vector2s zone) => lease != null && ReferenceEquals(lease, MaintenanceGate.CurrentLease) &&
+            CanResetSiteSector(zone, initialProtection);
+        bool AllowObject(ZDO zdo) => zdo.GetLong(ZDOVars.s_creator) == 0 && !GameWorld.IsQueuedForDeletion(zdo) &&
+            args.RetainObject?.Invoke(zdo) != true &&
+            GameWorld.DeletionProtectionReason(zdo, args.ProtectEpicLoot, args.ProtectEpicLootBounties, _alwaysProtected) == null;
+        var timer = Stopwatch.StartNew();
+        var count = 0;
+        foreach (var pair in _sites.Providers)
+        {
+            var reset = 0;
+            var skipped = 0;
+            foreach (var site in pair.Value)
+            {
+                if (_selectedZones != null && !_selectedZones.Contains(site.Representative)) continue;
+                if (count >= _options.MaxZonesPerFrame || timer.Elapsed.TotalMilliseconds >= _options.FrameBudgetMilliseconds)
+                {
+                    yield return null;
+                    count = 0;
+                    timer.Restart();
+                }
+                yield return WaitUntilUnpaused(timer);
+                RequireWorld();
+                if (!ReferenceEquals(lease, MaintenanceGate.CurrentLease) || lease == null)
+                    throw new InvalidOperationException("FreshWorld lost the site reset lease.");
+                if (GameWorld.IsGenerated(site.Representative) && _sites.Renew(pair.Key, site, Allowed, AllowObject)) reset++;
+                else skipped++;
+                count++;
+            }
+            _log($"Site reset ({pair.Key}): {reset} reset, {skipped} skipped.");
+        }
+    }
+
     private bool ExcludedForRun(Vector2s zone) => _planningExcludedZones.Contains(zone) || _residualZones.Contains(zone);
 
     private int CaptureWorldProtection()
@@ -215,6 +268,8 @@ internal sealed class MaintenancePipeline
         foreach (var zdo in objects)
         {
             if (!zdo.IsValid()) continue;
+            // Surviving ownership tags also protect sectors while the provider is absent.
+            if (SiteResetPlan.Tagged(zdo)) _sites.Reserved.Add(ZoneSystem.GetZone(zdo.GetPosition()));
             _invasions.Observe(zdo);
             _pathOfValheim.IndexSavedObject(zdo);
             if (_odinsHollow == null && OdinsHollowDungeons.HasSavedData(zdo))
@@ -236,6 +291,10 @@ internal sealed class MaintenancePipeline
         yield return WaitUntilUnpaused();
         RequireWorld();
         var candidates = SupplementCandidates(protectedZones);
+        if (_options.ZonesEnabled)
+            foreach (var zone in _sites.Reserved)
+                if (GameWorld.IsGenerated(zone) && !_reservedLocationZones.Contains(zone) && !ExcludedForRun(zone) &&
+                    (_selectedZones == null || _selectedZones.Contains(zone))) candidates.Add(zone);
         candidates.ExceptWith(_resourceExcludedZones);
         var args = Parameters(_options.VegetationSafeZones);
         // Keep this policy local to resources: zone and location resets remain independent.
@@ -642,8 +701,8 @@ internal sealed class MaintenancePipeline
             resourceIds.UnionWith(_options.VegetationIds);
             // Depleted resources are candidates too: presence of a current resource ZDO is not required.
             if (_zones.m_vegetation.Any(vegetation => vegetation.m_prefab != null && resourceIds.Contains(vegetation.m_prefab.name)))
-                foreach (var zone in supplements)
-                    if (!_reservedLocationZones.Contains(zone) && CanResetResourceZone(zone)) eligible.Add(zone);
+                foreach (var zone in supplements.Union(_sites.Reserved))
+                    if (generated.Contains(zone) && !_reservedLocationZones.Contains(zone) && CanResetResourceZone(zone)) eligible.Add(zone);
         }
         if (_options.LocationsEnabled)
         {
@@ -661,6 +720,10 @@ internal sealed class MaintenancePipeline
                     eligible.Add(LocationSelectionKey(zone));
         }
 
+        if (_options.SitesEnabled)
+            foreach (var site in _sites.Providers.Values.SelectMany(sites => sites))
+                if (site.Sectors.All(zone => CanResetSiteSector(zone, protectedZones))) eligible.Add(site.Representative);
+
         var candidates = eligible.ToArray();
         var count = (int)((candidates.Length * (long)_resetPercent + 50) / 100);
         var random = new System.Random(); // Never change Unity's world-generation random state.
@@ -676,7 +739,7 @@ internal sealed class MaintenancePipeline
     }
 
     private bool CanResetResourceZone(Vector2s zone) =>
-        !_resourceExcludedZones.Contains(zone) && CanResetZone(zone, _options.VegetationSafeZones);
+        !_resourceExcludedZones.Contains(zone) && CanResetZone(zone, _options.VegetationSafeZones, allowSite: true);
 
     private static HashSet<Vector2s> ProtectedSnapshot(int size, HashSet<Vector2s> generated)
     {
@@ -686,13 +749,15 @@ internal sealed class MaintenancePipeline
         return protectedZones;
     }
 
-    private bool CanResetZone(Vector2s zone, int safeZones, HashSet<Vector2s>? initialProtection = null)
+    private bool CanResetZone(Vector2s zone, int safeZones, HashSet<Vector2s>? initialProtection = null, bool allowSite = false)
     {
         RequireWorld();
         // Called before every attempt, including retries after loading. Once observed, a player's
         // zone and its eight neighbors stay excluded for this run, even after the player moves.
         GameWorld.CollectPlayerZones(_playerZones);
         if (!CanResetTerrain(zone)) return false;
+        if (!allowSite && (_sites.Reserved.Contains(zone) ||
+            _sites.Providers.Count > 0 && GameWorld.GetZDOs(zone).Any(SiteResetPlan.Tagged))) return false;
         // Keep recorded positions separate from this fixed protection policy. Probe at most nine
         // coordinates without allocating a larger set, and never wrap the native short boundaries.
         for (var x = Math.Max(short.MinValue, zone.x - 1); x <= Math.Min(short.MaxValue, zone.x + 1); x++)
@@ -726,11 +791,13 @@ internal sealed class MaintenancePipeline
             SafeZones = safeZones,
             ProtectEpicLoot = _options.EpicLootProtectionEnabled,
             ProtectEpicLootBounties = _options.EpicLootBountyProtectionEnabled,
-            CanResetTerrain = zone => !_reservedLocationZones.Contains(zone) && CanResetTerrain(zone),
+            CanResetTerrain = zone => !_reservedLocationZones.Contains(zone) &&
+                (!fullZoneReset || !_sites.Reserved.Contains(zone)) && CanResetTerrain(zone),
             CanDeleteObject = zdo =>
             {
                 var zone = ZoneSystem.GetZone(zdo.GetPosition());
-                return !_reservedLocationZones.Contains(zone) && !ExcludedForRun(zone);
+                return !_reservedLocationZones.Contains(zone) && !ExcludedForRun(zone) && !SiteResetPlan.Tagged(zdo) &&
+                    (!fullZoneReset || !_sites.Reserved.Contains(zone));
             },
             AlwaysProtected = _alwaysProtected,
             RetainObject = retain,

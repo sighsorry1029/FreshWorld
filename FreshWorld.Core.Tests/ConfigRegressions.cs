@@ -24,6 +24,7 @@ internal static class ConfigRegressions
             var file = new ConfigFile(); var cfg = new FreshWorldConfig(file); var snapshot = cfg.Capture();
             var keys = new[] { "General.Enabled", "General.AutomaticResetPercent", "General.Mode", "General.GameDayInterval", "General.DailyTimes",
                 "Reset.Zones", "Reset.Resources", "Reset.Locations", "Reset.ResourceIds", "Reset.TerrainResourceIds", "Reset.LocationIds", "Reset.LocationResetRadii", "Reset.ResourceTerrainRadius",
+                "Reset.Sites", "Reset.SiteIds",
                 "Protection.ZoneSafeZones", "Protection.ResourceSafeZones", "Protection.ResourceExcludedZones", "Protection.LocationSafeZones", "Protection.AlwaysProtectedPrefabs", "EpicLoot.EpicLootProtection", "EpicLoot.EpicLootBountyProtection", "Protection.PieceBlacklist",
                 "Path of Valheiman.AltarProtection", "Path of Valheiman.BlightProtection", "Path of Valheiman.DungeonProtection", "Path of Valheiman.MerchantProtection", "Path of Valheiman.TreasureProtection", "Path of Valheiman.AzuriteVegetation", "Path of Valheiman.RunicVeinVegetation" };
             Assert(file.BoundKeys.OrderBy(x => x).SequenceEqual(keys.OrderBy(x => x)), "exposed cfg does not match the expected keys");
@@ -37,6 +38,16 @@ internal static class ConfigRegressions
                 snapshot.Options.LocationIds.Contains("TheHole01") && snapshot.Options.LocationIds.Contains("MorkBorg") &&
                 !snapshot.Options.LocationIds.Intersect(new[] { "Mistlands_Giant1:dark", "FortressRuins", "AshlandRuins" }).Any(), "reset target defaults");
             Assert(snapshot.Options.ZonesEnabled && snapshot.Options.VegetationEnabled && !snapshot.Options.LocationsEnabled, "stage defaults");
+            Assert(!snapshot.Options.SitesEnabled && snapshot.Options.SiteIds.Length == 0, "sites must be opt-in");
+            file.Set("Reset", "Sites", "true");
+            file.Set("Reset", "SiteIds", "CO_Wreck, PlainsShore");
+            var sites = cfg.Capture().Options;
+            sites.SiteIds[0] = "changed";
+            Assert(sites.SitesEnabled && sites.SiteIds.SequenceEqual(new[] { "CO_Wreck", "PlainsShore" }), "site filter snapshot");
+            file.Set("Reset", "SiteIds", "CO_*");
+            Invalid(() => cfg.Capture());
+            file.Set("Reset", "SiteIds", "CO_Wreck,CO_Wreck");
+            Invalid(() => cfg.Capture());
             Assert(snapshot.Options.ZoneSafeZones == 1 && snapshot.Options.VegetationSafeZones == 0 && snapshot.Options.LocationSafeZones == 0, "independent protection defaults");
             Assert(snapshot.Options.PieceBlacklist.SequenceEqual(new[] { "fire_pit" }),
                 "only campfires should be excluded from automatic Piece markers by default");

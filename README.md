@@ -8,7 +8,7 @@ FreshWorld restores explored areas of your Valheim world on a schedule or with o
 
 ![Location reset near player-built structures](https://i.ibb.co/TBdLgKyB/locationradiusaresafe.gif)
 
-*With location resets enabled, `LocationSafeZones = 0` allows a site to regenerate inside a base.*
+*With location resets enabled, `LocationSafeZones = 0` allows a location to regenerate inside a base.*
 
 ![Player-built pieces inside a location's reset radius](https://i.ibb.co/5hRF2ZXf/freshlocationforce.gif)
 
@@ -42,9 +42,10 @@ FreshWorld saves the world before making changes. It runs the enabled stages in 
 | --- | --- | --- |
 | Zones | On | Previously generated zones can reset even when nobody is nearby. Their terrain, vegetation, and locations regenerate the next time the game loads them. |
 | Resources | On | In eligible zones left standing, the default `TerrainResourceIds` restores copper and silver plus the ground within 20 m of each deposit. Add trees or other vegetation to `ResourceIds` for regrowth alone. |
-| Locations | Off | Enable `Locations` and list prefab names in `LocationIds` to restore specific sites that the zone stage skipped. A dungeon in a fully reset zone can regenerate with this switch off. |
+| Locations | Off | Enable `Locations` and list prefab names in `LocationIds` to restore selected locations that the zone stage skipped. A dungeon in a fully reset zone can regenerate with this switch off. |
+| Sites | Off | Enable `Sites` to renew existing CustomOcean and NewWorld sites. Leave `SiteIds` empty for all kinds or enter names such as `CO_Wreck,PlainsShore`. |
 
-For resource or location restoration alone, set `Zones = false`. The enabled stages then check generated zones using their own target lists and protection settings.
+To renew only sites, set `Zones = false`, `Resources = false`, `Locations = false` and `Sites = true`. Run `freshworld` for an immediate refresh. Every zone a site occupies must pass `ZoneSafeZones` and player protection.
 
 ## Protecting players and bases
 
@@ -65,6 +66,8 @@ Players protect their zone and its eight neighbors from direct resets. Once reco
 - For smaller automatic runs, lower `AutomaticResetPercent` from its default of `100`. At `20`, each run draws a fresh sample from eligible areas. Some may still be untouched after five or ten runs. Manual `freshworld` runs use the full eligible set and follow the same protection rules.
 
 ## Compatibility
+
+- **CustomOcean and NewWorld** reserve their sites from whole-zone and location resets even with `Sites = false`. Update any installed copies to builds supporting Site V1. FreshWorld stops before resetting if it cannot verify the site boundaries.
 
 - **Epic Loot** treasure hunts are protected by default. Enable `EpicLootBountyProtection` to protect bounties too.
 - **Path of Valheiman** altars, active Blight objectives, Halls dungeons, merchants, and active treasure caches are protected by default. **Back up your world before running `freshworld pov`.** This command restores missing Warden and Power altars and Halls entrances. If no nearby spot fits, it can permanently replace the site's vanilla dungeon and its contents. Use `freshworld status` for coordinates and failures. [Recovery guide](https://github.com/sighsorry1029/FreshWorld/blob/main/docs/path-of-valheim-compatibility.md)

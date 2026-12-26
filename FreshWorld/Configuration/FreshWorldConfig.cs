@@ -48,6 +48,9 @@ namespace FreshWorld.Configuration
         private readonly (short X, short Z)[] resourceExcludedZones;
         public (short X, short Z)[] ResourceExcludedZones => ((short X, short Z)[])resourceExcludedZones.Clone();
         public bool LocationsEnabled { get; }
+        public bool SitesEnabled { get; }
+        private readonly string[] siteIds;
+        public string[] SiteIds => (string[])siteIds.Clone();
         private readonly string[] locationIds;
         public string[] LocationIds => (string[])locationIds.Clone();
         private readonly Dictionary<string, float> locationResetRadii;
@@ -72,7 +75,8 @@ namespace FreshWorld.Configuration
             int automaticResetPercent, IReadOnlyDictionary<string, float> locationResetRadii,
             bool pathOfValheimAltarProtectionEnabled, bool pathOfValheimBlightProtectionEnabled, bool pathOfValheimDungeonProtectionEnabled,
             (short X, short Z)[] resourceExcludedZones,
-            bool pathOfValheimMerchantProtectionEnabled = true, bool pathOfValheimTreasureProtectionEnabled = true)
+            bool pathOfValheimMerchantProtectionEnabled = true, bool pathOfValheimTreasureProtectionEnabled = true,
+            bool sitesEnabled = false, string[]? siteIds = null)
         {
             AutomaticResetPercent = automaticResetPercent;
             this.locationResetRadii = locationResetRadii.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
@@ -85,6 +89,8 @@ namespace FreshWorld.Configuration
             VegetationTerrainRadius = vegetationTerrainRadius; VegetationSafeZones = vegetationSafeZones;
             this.resourceExcludedZones = ((short X, short Z)[])resourceExcludedZones.Clone();
             LocationsEnabled = locationsEnabled; this.locationIds = (string[])locationIds.Clone();
+            SitesEnabled = sitesEnabled;
+            this.siteIds = siteIds == null ? Array.Empty<string>() : (string[])siteIds.Clone();
             LocationSafeZones = locationSafeZones;
             EpicLootProtectionEnabled = epicLootProtectionEnabled;
             EpicLootBountyProtectionEnabled = epicLootBountyProtectionEnabled;
@@ -106,6 +112,7 @@ namespace FreshWorld.Configuration
         // Preserve raw scalar text: BepInEx's bool/enum deserializers can silently retain/default invalid input.
         // Capture parses every scalar so malformed config disables new work instead of changing its policy.
         private readonly ConfigEntry<string> enabled, zonesEnabled, vegetationEnabled, locationsEnabled;
+        private readonly ConfigEntry<string> sitesEnabled, siteIds;
         private readonly ConfigEntry<string> dailyTimes, gameDayInterval, automaticResetPercent, vegetationIds, terrainVegetationIds, locationIds, locationResetRadii;
         private readonly ConfigEntry<ConfigChoice<ScheduleMode>> mode;
         private readonly ConfigEntry<string> pieceBlacklist, terrainRadius, epicLootProtection, epicLootBountyProtection, alwaysProtectedPrefabs, resourceExcludedZones;
@@ -139,7 +146,7 @@ namespace FreshWorld.Configuration
                 "Reset generated zones first, including their resources and locations. Managed multi-zone locations reset with their neighboring sectors as one group using ZoneSafeZones; one protected sector skips that zone group. Selected locations in skipped groups can still be restored using LocationSafeZones. The resource and location switches below control only the extra restoration stages.",
                 700, ConfigPresentation.DrawToggle);
             vegetationEnabled = Bind("Reset", "Resources", "true",
-                "Restore both resource lists in zones retained by base protection. With Zones=false, both lists use all generated zones as candidates. If both lists are empty, this stage is skipped.",
+                "Restore both resource lists in zones retained by base protection or reserved for sites. With Zones=false, both lists use all generated zones as candidates. If both lists are empty, this stage is skipped.",
                 600, ConfigPresentation.DrawToggle);
             terrainVegetationIds = Bind("Reset", "TerrainResourceIds", "rock4_copper,silvervein",
                 "Comma-separated exact prefab IDs restored with surrounding terrain before ResourceIds. Empty skips this group; both groups share ResourceSafeZones. Use unique IDs without wildcards or command arguments.",
@@ -160,8 +167,15 @@ namespace FreshWorld.Configuration
                 "Comma-separated exact location IDs with minimum exterior radii in metres, such as MWL_AshlandsFort4=40. Each radius must be greater than 0 and at most 512. The larger of this value and the resolved native radius is used. With Zones=true, these areas reset as whole zone groups if every member passes ZoneSafeZones, even when Locations=false or the ID is absent from LocationIds. With Zones=false, they remain reserved from resource resets; enable Locations and add the ID to LocationIds for radius restoration. Empty removes explicit entries. Unknown IDs have no effect. Shared sectors connect zone groups; overlapping radii are skipped only in radius restoration. This is a cleanup radius, not automatic mesh-bound detection; use a radius covering every spawned structure origin.",
                 50);
 
+            sitesEnabled = Bind("Reset", "Sites", "false",
+                "Ask CustomOcean and NewWorld to renew existing sites after other stages. Independent of Locations. All site sectors must pass ZoneSafeZones and player protection. Site sectors are reserved from whole-zone and location resets even when this switch is off.",
+                40, ConfigPresentation.DrawToggle);
+            siteIds = Bind("Reset", "SiteIds", "",
+                "Optional comma-separated exact site kinds, for example CO_Wreck,PlainsShore. Empty selects every available kind. Only sites that already exist can be renewed.",
+                30);
+
             zoneSafeZones = Bind("Protection", "ZoneSafeZones", new ConfigChoice<SafeZoneRange>("1"),
-                "Zone reset marker protection: 1 = Marker zone, 2 = 3x3 zones. Only 1 or 2 is allowed; 0 is rejected without conversion. Player zones and their eight neighbors are always excluded from direct resets for the rest of the run; terrain and border edits from outside this area can still affect it.",
+                "Zone and site reset marker protection. Use 1 for the marker zone or 2 for the surrounding 3x3. Player zones and their eight neighbors are always excluded from direct resets for the rest of the run. Terrain and border edits from outside this area can still affect it.",
                 400, choices: ConfigPresentation.ZoneSafeZoneChoices);
             vegetationSafeZones = Bind("Protection", "ResourceSafeZones", new ConfigChoice<SafeZoneRange>("0"),
                 "Marker protection for both resource groups: 0 = No protection, 1 = Marker zone, 2 = 3x3 zones. Only 0, 1, or 2 is allowed. A value of 0 permits resource and terrain restoration inside base zones. Player zones and their eight neighbors are always excluded from direct resets for the rest of the run; terrain restoration from outside this area can still affect it.",
@@ -262,7 +276,8 @@ namespace FreshWorld.Configuration
                 ReadBool(Value(pathOfValheimDungeonProtection), "Path of Valheiman.DungeonProtection"),
                 ParseResourceExcludedZones(Value(resourceExcludedZones)),
                 ReadBool(Value(pathOfValheimMerchantProtection), "Path of Valheiman.MerchantProtection"),
-                ReadBool(Value(pathOfValheimTreasureProtection), "Path of Valheiman.TreasureProtection"));
+                ReadBool(Value(pathOfValheimTreasureProtection), "Path of Valheiman.TreasureProtection"),
+                ReadBool(Value(sitesEnabled), "Reset.Sites"), OptionalIds(Value(siteIds), "Reset.SiteIds"));
             return new RuntimeSettings(schedule, options,
                 ReadBool(Value(pathOfValheimAzuriteVegetation), "Path of Valheiman.AzuriteVegetation"),
                 ReadBool(Value(runicVeinVegetation), "Path of Valheiman.RunicVeinVegetation"));

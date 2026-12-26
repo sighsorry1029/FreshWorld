@@ -45,6 +45,7 @@
     <None Include="$(ManagedDir)/UnityEngine.CoreModule.dll" Link="UnityEngine.CoreModule.dll" CopyToOutputDirectory="PreserveNewest" />
     <None Include="$(ManagedDir)/UnityEngine.IMGUIModule.dll" Link="UnityEngine.IMGUIModule.dll" CopyToOutputDirectory="PreserveNewest" />
     <!-- Optional integration probe only: the production plugin has no ConfigManager dependency. -->
+    <None Include="$(ManagedDir)/assembly_utils.dll" Link="assembly_utils.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(ConfigManagerAssemblyPath)')" />
     <None Include="$(ConfigManagerAssemblyPath)" Link="ConfigManager.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(ConfigManagerAssemblyPath)')" />
   </ItemGroup>
   <Target Name="ValidateHarmonyReference" BeforeTargets="ResolveReferences">

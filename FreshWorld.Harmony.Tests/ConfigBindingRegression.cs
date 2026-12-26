@@ -14,6 +14,7 @@ internal static class ConfigBindingRegression
     {
         "General.Enabled", "General.AutomaticResetPercent", "General.Mode", "General.GameDayInterval", "General.DailyTimes",
         "Reset.Zones", "Reset.Resources", "Reset.Locations", "Reset.ResourceIds", "Reset.TerrainResourceIds",
+        "Reset.Sites", "Reset.SiteIds",
         "Reset.LocationIds", "Reset.LocationResetRadii", "Reset.ResourceTerrainRadius", "Protection.ZoneSafeZones",
         "Protection.ResourceSafeZones", "Protection.ResourceExcludedZones", "Protection.LocationSafeZones", "Protection.PieceBlacklist",
         "EpicLoot.EpicLootProtection", "EpicLoot.EpicLootBountyProtection", "Protection.AlwaysProtectedPrefabs",
@@ -34,6 +35,8 @@ internal static class ConfigBindingRegression
         {
             ("General.Enabled", "not-a-boolean"),
             ("Reset.Locations", "maybe"),
+            ("Reset.Sites", "yes"),
+            ("Reset.SiteIds", "CO_*"),
             ("EpicLoot.EpicLootProtection", "maybe"),
             ("EpicLoot.EpicLootBountyProtection", "maybe"),
             ("Path of Valheiman.AltarProtection", "maybe"),
@@ -98,6 +101,7 @@ internal static class ConfigBindingRegression
         Require(settings.Options.VegetationIds.SequenceEqual(new[] { "Beech1", "Birch1" }) &&
             settings.Options.TerrainVegetationIds.SequenceEqual(new[] { "rock4_copper" }) &&
             settings.Options.LocationIds.SequenceEqual(new[] { "Hildir_cave" }) &&
+            settings.Options.SitesEnabled && settings.Options.SiteIds.SequenceEqual(new[] { "CO_Wreck", "AlpineShore" }) &&
             settings.Options.PieceBlacklist.SequenceEqual(new[] { "piece_beehive", "piece_workbench" }) &&
             settings.Options.AlwaysProtectedPrefabs.SequenceEqual(new[] { "Player_tombstone", "custom_marker" }),
             "The existing exact-ID lists were changed.");
@@ -202,7 +206,7 @@ internal static class ConfigBindingRegression
             var drawer = ReadPublicField(tag, "CustomDrawer", typeof(Action<ConfigEntryBase>));
             var choices = (object[]?)ReadPublicField(tag, "AcceptableValues", typeof(object[]));
             var expectsDrawer = key == "General.Enabled" || key == "General.GameDayInterval" || key == "General.AutomaticResetPercent" ||
-                key == "Reset.Zones" || key == "Reset.Resources" || key == "Reset.Locations" ||
+                key == "Reset.Zones" || key == "Reset.Resources" || key == "Reset.Locations" || key == "Reset.Sites" ||
                 key == "Reset.ResourceTerrainRadius" || key == "EpicLoot.EpicLootProtection" ||
                 key == "EpicLoot.EpicLootBountyProtection" || key == "Path of Valheiman.AltarProtection" || key == "Path of Valheiman.BlightProtection" || key == "Path of Valheiman.DungeonProtection" || key == "Path of Valheiman.MerchantProtection" || key == "Path of Valheiman.TreasureProtection" || key == "Path of Valheiman.AzuriteVegetation" || key == "Path of Valheiman.RunicVeinVegetation";
             Require(expectsDrawer ? drawer is Action<ConfigEntryBase> : drawer == null,
@@ -264,9 +268,17 @@ internal static class ConfigBindingRegression
             .Methods.Single(method => method.Name == "DrawSettingValue");
         var valuesRead = draw.Body.Instructions.Single(instruction => instruction.Operand is Mono.Cecil.MethodReference method &&
             method.Name == "get_AcceptableValues" && method.DeclaringType.Name == "SettingEntryBase");
-        Require((valuesRead.Next.OpCode.Code == Mono.Cecil.Cil.Code.Brfalse || valuesRead.Next.OpCode.Code == Mono.Cecil.Cil.Code.Brfalse_S) &&
-            valuesRead.Next.Next.OpCode.Code == Mono.Cecil.Cil.Code.Ldarg_1 &&
-            valuesRead.Next.Next.Next.Operand is Mono.Cecil.MethodReference list && list.Name == "DrawListField",
+        // Debug builds spill the non-null comparison before the same conditional branch.
+        var branch = valuesRead.Next;
+        if (branch.OpCode.Code == Mono.Cecil.Cil.Code.Ldnull && branch.Next.OpCode.Code == Mono.Cecil.Cil.Code.Cgt_Un &&
+            branch.Next.Next.OpCode.Code == Mono.Cecil.Cil.Code.Stloc_S &&
+            branch.Next.Next.Next.OpCode.Code == Mono.Cecil.Cil.Code.Ldloc_S &&
+            ReferenceEquals(branch.Next.Next.Operand, branch.Next.Next.Next.Operand))
+            branch = branch.Next.Next.Next.Next;
+        Require((branch.OpCode.Code == Mono.Cecil.Cil.Code.Brfalse || branch.OpCode.Code == Mono.Cecil.Cil.Code.Brfalse_S) &&
+            branch.Next.OpCode.Code == Mono.Cecil.Cil.Code.Ldarg_1 &&
+            branch.Next.Next.Operand is Mono.Cecil.MethodReference list && list.Name == "DrawListField" &&
+            branch.Operand is Mono.Cecil.Cil.Instruction skip && skip.Offset > branch.Next.Next.Offset,
             "The installed ConfigManager no longer routes a nonnull choice list to DrawListField.");
         System.Console.WriteLine("PASS installed ConfigManager reads lossless choice metadata for its native list path (no GUI rendering)");
         return 1;
@@ -357,6 +369,8 @@ internal static class ConfigBindingRegression
         ["Reset.Zones"] = "false",
         ["Reset.Resources"] = "true",
         ["Reset.Locations"] = "true",
+        ["Reset.Sites"] = "true",
+        ["Reset.SiteIds"] = "CO_Wreck,AlpineShore",
         ["Reset.ResourceIds"] = "Beech1,Birch1",
         ["Reset.TerrainResourceIds"] = "rock4_copper",
         ["Reset.LocationIds"] = "Hildir_cave",

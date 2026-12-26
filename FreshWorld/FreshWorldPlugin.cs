@@ -21,7 +21,7 @@ namespace FreshWorld
     {
         public const string Author = "sighsorry";
         public const string ModName = "FreshWorld";
-        public const string ModVersion = "1.2.7";
+        public const string ModVersion = "1.2.8";
         public const string ModGUID = Author + "." + ModName;
         public const string PluginGuid = ModGUID;
         public const string PluginName = ModName;
@@ -160,7 +160,7 @@ namespace FreshWorld
                 povAzurite?.Configure(next.PathOfValheimAzuriteVegetationEnabled);
                 runicVeins?.Configure(next.RunicVeinVegetation);
                 if (reloadFile) configSync?.Publish();
-                Logger.LogInfo($"Configuration applied: automatic={next.AutomaticEnabled}, schedule={next.Schedule.Mode}, timezone={next.Schedule.TimeZone.Id}, safeZones={next.Options.ZoneSafeZones}/{next.Options.VegetationSafeZones}/{next.Options.LocationSafeZones} (zones/resources/locations).");
+                Logger.LogInfo($"Configuration applied: automatic={next.AutomaticEnabled}, schedule={next.Schedule.Mode}, timezone={next.Schedule.TimeZone.Id}, sites={next.Options.SitesEnabled}, safeZones={next.Options.ZoneSafeZones}/{next.Options.VegetationSafeZones}/{next.Options.LocationSafeZones} (zones/resources/locations).");
                 nextPoll = 0;
             }
             catch (Exception error)
@@ -372,6 +372,7 @@ namespace FreshWorld
                 pendingManual = new ManualRequest(run, context, settings.Options);
                 context.Reply("Accepted " + run.Id + ". Host cfg: zones=" + settings.Options.ZonesEnabled +
                     ", vegetation=" + settings.Options.VegetationEnabled + ", locations=" + settings.Options.LocationsEnabled +
+                    ", sites=" + settings.Options.SitesEnabled +
                     ", safeZones=" + settings.Options.ZoneSafeZones + "/" + settings.Options.VegetationSafeZones + "/" +
                     settings.Options.LocationSafeZones + " (zones/resources/locations).");
                 Logger.LogInfo("Manual request accepted from " + context.Actor + ": " + run.Id);
@@ -482,6 +483,7 @@ namespace FreshWorld
             var last = scheduler?.Attempts.LastOrDefault();
             var policy = "Automatic=" + settings.AutomaticEnabled + "; manual commands available; Mode=" + settings.Schedule.Mode + "; zones=" + settings.Options.ZonesEnabled +
                 ", resources=" + settings.Options.VegetationEnabled + ", locations=" + settings.Options.LocationsEnabled +
+                ", sites=" + settings.Options.SitesEnabled +
                 "; safeZones=" + settings.Options.ZoneSafeZones + "/" + settings.Options.VegetationSafeZones + "/" +
                 settings.Options.LocationSafeZones + " (zones/resources/locations). ";
             if (last == null) return policy + (lastPovResult == null ?

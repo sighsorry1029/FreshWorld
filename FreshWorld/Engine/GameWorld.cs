@@ -509,7 +509,7 @@ internal static class GameWorld
         return actual != null && ReferenceEquals(actual, mapped) && ReferenceEquals(actual.GetZDO(), zdo);
     }
 
-    private static string? DeletionProtectionReason(ZDO zdo, bool protectEpicLoot, bool protectEpicLootBounties,
+    internal static string? DeletionProtectionReason(ZDO zdo, bool protectEpicLoot, bool protectEpicLootBounties,
         AlwaysProtectedObjects? alwaysProtected)
     {
         if (IsPlayer(zdo)) return "player";

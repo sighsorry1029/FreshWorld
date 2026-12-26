@@ -2,9 +2,16 @@ using FreshWorld.Backend;
 using FreshWorld.Configuration;
 using FreshWorld.Runtime;
 using FreshWorld.Engine;
+using Sighsorry.Sites;
 
 var tests = new (string Name, Action Body)[]
 {
+    ("sites reserve whole sectors when disabled, with targeted resources and orphan tags protected", SiteReservation),
+    ("site reservations block overlapping location groups and late site arrivals", SiteOverlap),
+    ("provider-qualified keys, opt-in kind filters, host callbacks and renewal report", SiteProviders),
+    ("site protection covers every sector, current objects and player movement", SiteProtection),
+    ("percentage draws one site sector, skipping unknown or ungenerated sites", SiteSelection),
+    ("site enumeration refuses invalid or unready providers before destructive changes", SiteFailures),
     ("optional dungeon adapters run only for their plugin or saved evidence", OptionalDungeons),
     ("PoV dungeon retention reaches all stages while allowing ground terrain resets", PovDungeonStages),
     ("PoV merchant-only and treasure-only options reach all reset stages", PovMerchantTreasureStages),
@@ -143,6 +150,164 @@ foreach (var (name, body) in tests)
 }
 System.Console.WriteLine($"{tests.Length - failures}/{tests.Length} backend regression tests passed.");
 return failures == 0 ? 0 : 1;
+
+static RunOptions SitesOnly() => new() { ZonesEnabled = false, VegetationEnabled = false, LocationsEnabled = false, SitesEnabled = true };
+
+static void SiteReservation()
+{
+    SiteProvider.Register();
+    foreach (var x in new[] { 0, 1, 7, 9 }) Fake.AddZone(x);
+    var orphan = new ZDO { Prefab = "Pickable_Barley_Wild", Zone = new(7, 0) };
+    orphan.Ints["sighsorry.NewWorld.site.slot".GetStableHashCode()] = 7;
+    ZDOMan.instance.Objects.Add(orphan);
+    var run = Run(new RunOptions());
+    True(run.Success, string.Join(", ", run.Errors));
+    True(Changed("zones").SetEquals([9]));
+    True(!Fake.Arguments["zones"].CanResetTerrain!(new Vector2s(0, 0)));
+    True(Changed("vegetation").SetEquals([0, 1, 7]));
+    True(!Fake.Arguments["vegetation"].CanDeleteObject!(orphan));
+    True(Changed("locations").Count == 0);
+    True(!Fake.Calls.Contains("renew:opaque"));
+}
+
+static void SiteOverlap()
+{
+    foreach (var zones in new[] { false, true })
+    {
+        Fake.Reset(); SiteProvider.Register(); MultiZoneWorld();
+        SiteProvider.Enumerate = visit => { visit("fringe", "CO_Wreck", [1], [0]); return true; };
+        var options = MultiZoneOptions();
+        options.ZonesEnabled = zones;
+        options.SitesEnabled = true;
+        options.VegetationEnabled = false;
+        var result = Run(options);
+        True(result.Success && Fake.Calls.Contains("renew:fringe"));
+        True(Changed("locations").Count == 0 && !Changed("zones").Contains(0));
+        if (zones) True(Changed("zones").SetEquals([4]));
+    }
+
+    Fake.Reset(); SiteProvider.Register(); Fake.AddZone(5);
+    Fake.OnStart = kind =>
+    {
+        if (kind == "zones")
+            ZDOMan.instance.Objects.Add(new ZDO { Zone = new(5, 0), Prefab = "CO_Anchor",
+                Ints = { ["CO_SiteId".GetStableHashCode()] = 24 } });
+    };
+    True(Run(new RunOptions { VegetationEnabled = false }).Success);
+    True(!Changed("zones").Contains(5));
+}
+
+static void SiteProviders()
+{
+    SiteProvider.Register();
+    SiteProvider.Register("sighsorry.NewWorld");
+    Fake.AddZone(0); Fake.AddZone(1);
+    var calls = 0;
+    Func<int, int, bool>? captured = null;
+    Func<ZDO, bool>? objectCallback = null;
+    SiteProvider.Reset = (key, zone, obj) =>
+    {
+        Equal("opaque", key);
+        True(zone(0, 0) && zone(1, 0) && !zone(1, 1) && !zone(65536, 0));
+        True(obj(new() { Prefab = "Chest" }) && !obj(new() { Prefab = "Player" }));
+        True(!obj(new() { Prefab = "Player_tombstone" }) && !obj(new() { Prefab = "Chest", Zone = new(2, 0) }));
+        True(!obj(new() { Prefab = "Chest", Ints = { [ZDOVars.s_creator] = 10 } }));
+        True(!obj(new() { Prefab = "Chest", Deleting = true }));
+        True(!obj(new() { Valid = false }) && !obj(new() { Prefab = "EL_SpawnController" }));
+        captured = zone; objectCallback = obj;
+        return ++calls == 1 ? 1 : 0;
+    };
+    var logs = new List<string>();
+    var options = SitesOnly();
+    var run = Run(options, logs: logs);
+    True(run.Success, string.Join(", ", run.Errors));
+    Equal(2, calls);
+    True(!captured!(0, 0) && !objectCallback!(new() { Prefab = "Chest" }));
+    True(logs.Contains("Site reset (sighsorry.CustomOcean): 1 reset, 0 skipped."));
+    True(logs.Contains("Site reset (sighsorry.NewWorld): 0 reset, 1 skipped."));
+    options.SiteIds = ["co_wreck"];
+    run = Run(options);
+    True(run.Success && run.Warnings.Any(w => w.Contains("co_wreck")));
+    Equal(2, calls);
+}
+
+static void SiteProtection()
+{
+    foreach (var reason in new[] { "player", "marker", "pending", "absolute", "late" })
+    {
+        Fake.Reset();
+        SiteProvider.Register();
+        Fake.AddZone(0);
+        if (reason == "player") Fake.PlayerZones.Add(new(2, 1));
+        if (reason == "marker") Fake.MarkerZones.Add(new(1, 0));
+        if (reason == "pending") GameWorld.RootlessLoads.Add(new(1, 0));
+        if (reason == "absolute") ZDOMan.instance.Objects.Add(new() { Zone = new(1, 0), Prefab = "Player_tombstone" });
+        if (reason == "late")
+        {
+            Fake.AddZone(10);
+            SiteProvider.Enumerate = visit =>
+            {
+                visit("first", "CO_Wreck", [10], [0]);
+                visit("opaque", "CO_Wreck", [0, 1], [0, 0]);
+                return true;
+            };
+            SiteProvider.Reset = (key, zone, obj) => { Fake.Calls.Add("renew:" + key); Fake.PlayerZones.Add(new(2, 0)); return 1; };
+        }
+        True(Run(SitesOnly()).Success);
+        True(!Fake.Calls.Contains("renew:opaque"), reason);
+        if (reason == "late") True(Fake.Calls.Contains("renew:first"));
+    }
+}
+
+static void SiteSelection()
+{
+    True(Run(SitesOnly()).Warnings.Any(m => m.Contains("neither CustomOcean nor NewWorld")));
+    foreach (var percent in new[] { 0, 25, 50, 100 })
+    {
+        Fake.Reset(); SiteProvider.Register();
+        Fake.AddZone(0); Fake.AddZone(1); Fake.AddZone(2);
+        SiteProvider.Enumerate = visit =>
+        {
+            visit("one", "CO_Wreck", [1, 0], [0, 0]);
+            visit("two", "CO_Wreck", [2, 3], [0, 0]);
+            visit("missing", "CO_Wreck", [4], [0]);
+            return true;
+        };
+        var options = SitesOnly(); options.SiteIds = ["CO_Wreck"];
+        True(Run(options, resetPercent: percent).Success);
+        Equal((2 * percent + 50) / 100, Fake.Calls.Count(c => c.StartsWith("renew:")));
+        True(!Fake.Calls.Contains("renew:missing"));
+    }
+}
+
+static void SiteFailures()
+{
+    foreach (var mode in new[] { "absent-api", "unready", "exception", "invalid", "range", "duplicate" })
+    {
+        Fake.Reset(); Fake.AddZone(5); SiteProvider.Register();
+        if (mode == "absent-api") BepInEx.Bootstrap.Chainloader.PluginInfos["sighsorry.CustomOcean"] = new();
+        SiteProvider.Enumerate = visit =>
+        {
+            visit("one", "CO_Wreck", [5], [0]);
+            if (mode == "unready") return false;
+            if (mode == "exception") throw new Exception("test failure");
+            if (mode == "invalid") visit("two", "CO_Wreck", [5], []);
+            if (mode == "range") visit("two", "CO_Wreck", [65541], [0]);
+            if (mode == "duplicate") visit("one", "CO_Wreck", [7], [0]);
+            return true;
+        };
+        var run = Run(new RunOptions());
+        True(!run.Success && run.Errors.Any(e => e.Message.Contains("No reset started")), mode);
+        True(!Fake.Calls.Contains("zones.start") && GameWorld.IsGenerated(new(5, 0)));
+    }
+    foreach (var code in new[] { -1, 2 })
+    {
+        Fake.Reset(); Fake.AddZone(0); SiteProvider.Register();
+        SiteProvider.Reset = (key, zone, obj) => code;
+        var run = Run(SitesOnly());
+        True(!run.Success && run.Errors.Any(e => e.Message.Contains("CO_Wreck") && e.Message.Contains("opaque")));
+    }
+}
 
 static void PlanningSlowProgress()
 {

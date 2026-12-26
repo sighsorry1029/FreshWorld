@@ -18,6 +18,7 @@ public class Console : Terminal { public static Console instance = new(); }
 public class ZRpc { }
 public static class HashExtensions { public static int GetStableHashCode(this string value) => StringComparer.Ordinal.GetHashCode(value); }
 public readonly record struct ZDOID(long Id) { public long UserID => 1; public uint ID => (uint)Id; }
+public static class ZDOVars { public static readonly int s_creator = "creator".GetStableHashCode(); }
 public class ZDO
 {
     private static long _nextId;
@@ -27,6 +28,7 @@ public class ZDO
     public bool IsBounty;
     private static readonly byte[] TreasurePayload = [1];
     public bool Valid = true;
+    public bool Deleting;
     public uint DataRevision;
     public Vector2s Zone;
     public bool IsValid() => Valid;
@@ -35,6 +37,7 @@ public class ZDO
     public readonly Dictionary<int, int> Ints = new();
     public readonly Dictionary<int, bool> Bools = new();
     public int GetInt(int key, int fallback = 0) => Ints.GetValueOrDefault(key, fallback);
+    public long GetLong(int key) => Ints.GetValueOrDefault(key);
     public readonly Dictionary<int, UnityEngine.Vector3> Vectors = new();
     public UnityEngine.Vector3 GetVec3(int key, UnityEngine.Vector3 fallback) => Vectors.GetValueOrDefault(key, fallback);
     public string GetString(int key) => Strings.TryGetValue(key, out var value) ? value :
@@ -276,6 +279,8 @@ namespace FreshWorld.Configuration
         public int VegetationSafeZones { get; set; }
         public (short X, short Z)[] ResourceExcludedZones { get; set; } = [];
         public bool LocationsEnabled { get; set; } = true;
+        public bool SitesEnabled { get; set; }
+        public string[] SiteIds { get; set; } = [];
         public string[] LocationIds { get; set; } = ["cave"];
         public IReadOnlyDictionary<string, float> LocationResetRadii { get; set; } = new Dictionary<string, float>();
         public int LocationSafeZones { get; set; }
@@ -327,6 +332,10 @@ namespace FreshWorld.Engine
     }
     public static class GameWorld
     {
+        internal static bool IsQueuedForDeletion(ZDO zdo) => zdo.Deleting;
+        internal static string? DeletionProtectionReason(ZDO zdo, bool treasure, bool bounties, AlwaysProtectedObjects? always) =>
+            zdo.Prefab == "Player" || always?.IsProtectedObject(zdo) == true || EpicLootProtection.IsProtectedObject(zdo, treasure, bounties) ||
+            JotunInvasionProtection.IsProtectedObject(zdo) ? "protected" : null;
         public static int AllSnapshotCount;
         public static IEnumerable<ZDO> AllZDOs() { AllSnapshotCount++; return ZDOMan.instance.Objects.ToArray(); }
         public static List<ZDO> GetZDOs(Vector2s zone) => ZDOMan.instance.Objects.Where(zdo => zdo.Valid && zdo.Zone == zone).ToList();

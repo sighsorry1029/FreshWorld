@@ -314,6 +314,8 @@ internal static class Program
         int previousReloads = f.Plugin.Config.ReloadCount;
         f.Plugin.Config.Set("Reset", "Zones", "false");
         f.Plugin.Config.Set("Reset", "Locations", "true");
+        f.Plugin.Config.Set("Reset", "Sites", "true");
+        f.Plugin.Config.Set("Reset", "SiteIds", "CO_Wreck");
         // Model the file watcher's event flag; parsing and capture execute through the real controller.
         f.SetField("reloadRequested", 1);
         f.Tick();
@@ -322,6 +324,8 @@ internal static class Program
         var dispatched = MaintenancePipeline.Created.Single();
         True(!dispatched.Options.ZonesEnabled && dispatched.Options.VegetationEnabled && dispatched.Options.LocationsEnabled,
             "due automatic work receives the newly applied stage policy");
+        True(dispatched.Options.SitesEnabled && dispatched.Options.SiteIds.Single() == "CO_Wreck",
+            "automatic reset receives site settings from the same config snapshot");
         Equal(0, f.Plugin.Config.SaveCount, "hot reload does not rewrite the cfg");
     }
 
@@ -534,6 +538,8 @@ internal static class Program
             c.Set("Reset", "TerrainResourceIds", "silvervein");
             c.Set("Reset", "ResourceTerrainRadius", "20");
             c.Set("Reset", "Locations", "true");
+            c.Set("Reset", "Sites", "true");
+            c.Set("Reset", "SiteIds", "CO_Wreck");
             c.Set("Protection", "LocationSafeZones", "0");
             c.Set("Protection", "PieceBlacklist", "piece_workbench,custom_marker");
             c.Set("EpicLoot", "EpicLootProtection", "false");
@@ -547,6 +553,8 @@ internal static class Program
         f.Plugin.Config.Set("Reset", "TerrainResourceIds", "rock4_copper");
         f.Plugin.Config.Set("Reset", "ResourceTerrainRadius", "0");
         f.Plugin.Config.Set("Reset", "Locations", "false");
+        f.Plugin.Config.Set("Reset", "Sites", "false");
+        f.Plugin.Config.Set("Reset", "SiteIds", "");
         f.Plugin.Config.Set("Protection", "LocationSafeZones", "1");
         f.Plugin.Config.Set("Protection", "PieceBlacklist", "");
         f.Plugin.Config.Set("EpicLoot", "EpicLootProtection", "true");
@@ -558,6 +566,8 @@ internal static class Program
         True(!dispatched.Options.ZonesEnabled && dispatched.Options.VegetationEnabled && dispatched.Options.LocationsEnabled,
             "accepted host stage snapshot must survive cfg value mutation before dispatch");
         Equal(0, dispatched.Options.LocationSafeZones, "accepted host location protection policy");
+        True(dispatched.Options.SitesEnabled && dispatched.Options.SiteIds.Single() == "CO_Wreck",
+            "manual reset keeps the host's accepted site selection");
         Equal("Beech1", dispatched.Options.VegetationIds.Single(), "accepted vegetation-only list");
         Equal("silvervein", dispatched.Options.TerrainVegetationIds.Single(), "accepted terrain resource list");
         Equal(20f, dispatched.Options.VegetationTerrainRadius, "accepted terrain resource radius");

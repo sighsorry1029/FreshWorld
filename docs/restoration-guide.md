@@ -11,10 +11,12 @@ Each run follows this sequence:
 ~~~text
 Save and wait for completion
 -> Resolve location bounds and plan connected zone groups
+-> Reserve existing CustomOcean and NewWorld sites
 -> Reset zones
 -> Restore resources with surrounding terrain
 -> Restore resources without terrain changes
 -> Reset selected locations
+-> Renew selected sites
 -> Finish
 ~~~
 
@@ -90,9 +92,11 @@ ResourceIds =
 Locations = false
 LocationIds = Hildir_crypt,Hildir_cave,Hildir_plainsfortress,SunkenCrypt4,Crypt2,Crypt3,Crypt4,MountainCave02,Mistlands_Giant1,Mistlands_Excavation1,Mistlands_DvergrTownEntrance1,Mistlands_DvergrTownEntrance2,Mistlands_DvergrBossEntrance1,CharredFortress,TheHole01,MorkBorg
 LocationResetRadii = MWL_AshlandsFort4=40
+Sites = false
+SiteIds =
 ~~~
 
-Zones, Resources, and Locations switch their respective stages on or off without erasing the ID lists. The extra location stage is disabled by default; set Locations=true to enable it. Existing cfg values are preserved.
+Zones, Resources, Locations and Sites switch their respective stages on or off without erasing the ID lists. The location and site stages default to off.
 
 | Resource list | Behavior |
 |---|---|
@@ -107,13 +111,34 @@ ResourceTerrainRadius applies **only to TerrainResourceIds**. A value of 0 resto
 
 LocationIds uses exact location IDs, with optional :variant suffixes. The default list contains 16 IDs, including TheHole01 and MorkBorg. Existing cfg selections are preserved; add these IDs to an existing list if wanted. An empty location list is invalid; use Locations=false to disable that stage while keeping its selection. Resource or location IDs unavailable in the current game are logged and skipped. If no selected IDs are recognized, their stage or group is skipped. The default selection is not a guarantee that every ID exists in every game or mod setup.
 
+### Renewing CustomOcean and NewWorld sites
+
+To refill only existing sites, use the following host settings in `BepInEx/config/sighsorry.FreshWorld.cfg`. Keep the other settings in your file.
+
+~~~ini
+[Reset]
+Zones = false
+Resources = false
+Locations = false
+Sites = true
+SiteIds =
+~~~
+
+Leave `SiteIds` empty to include all available kinds. To limit renewal to shipwrecks and plains shore sites, use `SiteIds = CO_Wreck,PlainsShore`. Names are case-sensitive. Wildcards and duplicate names are invalid. A kind with no materialized sites produces a warning. The owning mod restores its own objects in place. This stage never asks the game to place sites in unexplored areas.
+
+Run `freshworld` or wait for the normal schedule. `freshworld status` shows the active policy. The host logs how many sites each provider reported, how many were targeted, and how many were renewed or skipped. For partial automatic runs, one generated sector represents each site in the shared draw. Sites represented by the same sector share that draw. An ungenerated edge sector still participates in protection.
+
+FreshWorld checks every occupied sector against `ZoneSafeZones`, observed player neighborhoods, protected prefabs and objectives. If any sector is blocked, the whole site waits until another run. The owner can also skip sites with active users or unsafe objects. FreshWorld leaves ordinary resources under the resource stage and preserves tagged site objects even when their prefab names match configured resources.
+
+Both mods are optional. Use Site V1 builds of every installed provider. When a provider cannot report its sites, or returns invalid or duplicate keys, FreshWorld stops before reset work begins. A reset failure stops further work and reports the provider and key. Earlier changes remain. See [the provider contract](site-provider-v1.md) for the integration details.
+
 ### Which zones are affected?
 
 The zone stage considers **all previously generated zones**, not just zones currently loaded around players. It marks reset zones as ungenerated; the game recreates them when they are loaded again.
 
 Percentage selection uses only zones still marked as generated. Never-generated zones and already-reset zones that have not generated again are excluded from both the candidate count and the draw. A zone does not need to be loaded at the time of the run to qualify.
 
-With Zones=true, resource and ordinary single-zone location supplements use only zones protected by base markers in the initial plan that are still generated immediately before the supplemental operation. A managed location group skipped by base protection can still receive selected location restoration. Zones excluded after a deletion failure stay excluded even with LocationSafeZones=0. Successfully reset zones are excluded from location restoration for the rest of the run, even if they generate again before that stage.
+With Zones=true, resource and ordinary single-zone location supplements check zones retained by base markers that are still generated immediately before the operation. Existing site sectors are also eligible for targeted resources. FreshWorld reserves site sectors from whole-zone and location resets even when Sites=false or the site kind is filtered out. A managed location group skipped by base protection can still receive selected location restoration. Zones excluded after a deletion failure stay excluded even with LocationSafeZones=0. Successfully reset zones are excluded from location restoration for the rest of the run, even if they generate again before that stage.
 
 With Zones=false, supplements consider all currently generated zones, then apply their own ID and protection filters. This scope is fixed and has no cfg selector.
 
