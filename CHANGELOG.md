@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.10
+
+- Zone resets now run faster and use less temporary memory, especially in areas with many unloaded objects. FreshWorld still checks ownership before deleting anything and skips zones where it can safely isolate an ownership failure.
+
 ## 1.2.9
 
 - Fixed a zone reset failure when another mod redirects ownership of an attached object such as a Tick. FreshWorld retries only when the entire attachment chain can be safely removed together.
