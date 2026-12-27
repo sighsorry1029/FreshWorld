@@ -23,49 +23,46 @@ internal class ResetZones : ZoneOperation
         var surface = members ?? new HashSet<Vector2s> { zone };
         var dungeon = Args.PrepareDungeonReset?.Invoke(surface);
         var retain = dungeon?.RetainObject ?? Args.RetainObject;
-        // Attached objects need a verified deletion plan even in an otherwise ordinary zone.
         var objects = grouped || dungeon != null || retain != null ? null : GameWorld.GetZDOs(zone);
-        if (objects == null || objects.Exists(zdo => zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.SyncTransform) != ZDOID.None))
+        var plan = new GameWorld.ZoneDeletionPlan(surface, Args.ProtectEpicLoot, Args.ProtectEpicLootBounties,
+            Args.AlwaysProtected, retain, dungeon?.AdditionalObjects);
+        try
         {
-            if (!grouped && Args.CanDeleteObject != null && (objects ?? GameWorld.GetZDOs(zone)).Any(zdo => !Args.CanDeleteObject(zdo) && retain?.Invoke(zdo) != true))
-                throw new DungeonResetBlockedException($"Zone {zone} contains excluded objects; regeneration was skipped.");
-            var plan = new GameWorld.ZoneDeletionPlan(surface, Args.ProtectEpicLoot, Args.ProtectEpicLootBounties,
-                Args.AlwaysProtected, retain, dungeon?.AdditionalObjects);
-            try
+            if (objects != null && !objects.Exists(zdo => zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.SyncTransform) != ZDOID.None))
+                plan.CaptureSingle(zone, objects, Args.CanDeleteObject);
+            else
             {
+                if (!grouped && Args.CanDeleteObject != null && (objects ?? GameWorld.GetZDOs(zone)).Any(zdo => !Args.CanDeleteObject(zdo) && retain?.Invoke(zdo) != true))
+                    throw new DungeonResetBlockedException($"Zone {zone} contains excluded objects; regeneration was skipped.");
                 plan.Capture();
                 dungeon?.Validate();
-                plan.Validate(); // Immediately before the first ownership/deletion/border mutation.
+                plan.Validate();
                 // Group members are reserved from individual resets and authorized as a unit.
                 plan.ValidateZoneAttachments(grouped ? null : Args.CanDeleteObject);
-                OnMutationStarting();
-                foreach (var sector in surface) RecordBorders(sector);
-                plan.Delete();
-                dungeon?.Complete();
             }
-            catch (DungeonResetBlockedException) when (plan.Stage == "Preflight") { throw; }
-            catch (Exception error)
-            {
-                var reported = plan.ReportFailure(Args.Warn ?? Log, Args.RunId, zone, grouped, error);
-                bool canIsolate;
-                try { canIsolate = reported && surface.Contains(zone) && plan.CanIsolate(error, surface); }
-                catch (Exception verificationError)
-                {
-                    throw new AggregateException("Could not verify the scope of the failed deletion plan.", error, verificationError);
-                }
-                if (canIsolate)
-                    throw new ZoneResetResidualException(this, surface.ToArray(), error);
-                throw;
-            }
-            // A failure in dungeon finalization or in a later member's release is fatal.
-            foreach (var sector in surface) ReleaseGeneration(sector);
-            if (grouped) Log($"Location zone group at {zone}: {surface.Count} sectors reset together.");
-            return true;
+            plan.ClaimZoneObjects();
+            OnMutationStarting();
+            foreach (var sector in surface) RecordBorders(sector);
+            plan.Delete();
+            dungeon?.Complete();
         }
-        OnMutationStarting();
-        RecordBorders(zone);
-        ClearObjects(zone, objects, Args.CanDeleteObject);
-        ReleaseGeneration(zone);
+        catch (DungeonResetBlockedException) when (plan.Stage is "Plan" or "Preflight") { throw; }
+        catch (Exception error)
+        {
+            var reported = plan.ReportFailure(Args.Warn ?? Log, Args.RunId, zone, grouped, error);
+            bool canIsolate;
+            try { canIsolate = reported && surface.Contains(zone) && plan.CanIsolate(error, surface); }
+            catch (Exception verificationError)
+            {
+                throw new AggregateException("Could not verify the scope of the failed deletion plan.", error, verificationError);
+            }
+            if (canIsolate)
+                throw new ZoneResetResidualException(this, surface.ToArray(), error, plan.OwnershipRefused);
+            throw;
+        }
+        // A failure in dungeon finalization or in a later member's release is fatal.
+        foreach (var sector in surface) ReleaseGeneration(sector);
+        if (grouped) Log($"Location zone group at {zone}: {surface.Count} sectors reset together.");
         return true;
     }
 
@@ -83,15 +80,6 @@ internal class ResetZones : ZoneOperation
         AddBorder(zone.x - 1, zone.y - 1, BorderDirection.NorthEast);
         AddBorder(zone.x + 1, zone.y + 1, BorderDirection.SouthWest);
         AddBorder(zone.x - 1, zone.y + 1, BorderDirection.SouthEast);
-    }
-
-    private void ClearObjects(Vector2s zone, List<ZDO> objects, Func<ZDO, bool>? withinScope)
-    {
-        foreach (var zdo in objects)
-        {
-            if (zdo == null || !zdo.IsValid()) continue;
-            if (ZoneSystem.GetZone(zdo.GetPosition()) == zone) GameWorld.RemoveZDO(zdo, Args.ProtectEpicLoot, Args.ProtectEpicLootBounties, Args.AlwaysProtected, withinScope);
-        }
     }
 
     private void ReleaseGeneration(Vector2s zone)

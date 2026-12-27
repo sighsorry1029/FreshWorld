@@ -43,6 +43,7 @@ internal sealed class MaintenancePipeline
     private readonly SiteResetPlan _sites = new();
     private readonly HashSet<Vector2s> _residualZones = new();
     private int _residualUnits;
+    private int _ownershipRefusals;
     private readonly Dictionary<ZoneSystem.ZoneLocation, LocationMetadataFallback> _metadataFallbacks = new();
     private readonly HashSet<string> _skippedLocationPrefabs = new(StringComparer.Ordinal);
     private readonly HashSet<Vector2s> _planningExcludedZones = new();
@@ -58,7 +59,14 @@ internal sealed class MaintenancePipeline
         {
             var planning = PlanningExclusionSummary;
             if (_residualUnits == 0) return planning;
-            var residual = $"Completed zone resets: {_completedZoneResets.Count}. Units skipped after deletion started: {_residualUnits}. Possibly changed zones: {_residualZones.Count}. Skipped zones will be reconsidered on the next run.";
+            var residual = $"Completed zone resets: {_completedZoneResets.Count}. ";
+            if (_ownershipRefusals > 0)
+                residual += $"Units skipped before deletion due to ownership refusal: {_ownershipRefusals}. ";
+            if (_residualUnits > _ownershipRefusals)
+                residual += $"Units skipped after deletion started: {_residualUnits - _ownershipRefusals}. ";
+            residual += _residualUnits > _ownershipRefusals
+                ? $"Possibly changed zones: {_residualZones.Count}. " : $"Excluded zones: {_residualZones.Count}. ";
+            residual += "Skipped zones will be reconsidered on the next run.";
             return planning == null ? residual : planning + " " + residual;
         }
     }
@@ -212,6 +220,7 @@ internal sealed class MaintenancePipeline
     {
         _residualZones.UnionWith(failure.Zones);
         _residualUnits++;
+        if (failure.BeforeDeletion) _ownershipRefusals++;
     }
 
     private bool CanResetSiteSector(Vector2s zone, HashSet<Vector2s> initialProtection) =>
@@ -329,7 +338,7 @@ internal sealed class MaintenancePipeline
             if (!result.Finished || result.FailedCount > 0)
                 throw new InvalidOperationException($"{name} did not finish successfully ({result.FailedCount} failed zones).");
             var residual = operation is TrackedResetZones && _residualUnits > 0
-                ? $", {_residualZones.Count} excluded after deletion started" : "";
+                ? $", {_residualZones.Count} excluded for this run ({_ownershipRefusals} units refused ownership)" : "";
             _log($"{name}: {result.ChangedZones.Count} changed, {result.SkippedZones.Count} skipped " +
                 $"({result.TimedOutZones.Count} timed out){residual}; {elapsed.Elapsed.TotalSeconds:F1}s total, " +
                 $"{result.LoadWaitSeconds:F1}s waiting for zone or asset loading.");

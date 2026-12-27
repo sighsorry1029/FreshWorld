@@ -102,6 +102,9 @@ var tests = new (string Name, Action Body)[]
     ("unsafe attachments stop before the first zone mutation", UnsafeAttachments),
     ("attachment retries fail closed on changed state and native refusal", AttachmentChanges),
     ("ordinary non-owners and radius-only deletion never get an internal ownership retry", NoGeneralOwnershipOverride),
+    ("local ownership refusals hold the whole unit before deleting anything", ZoneOwnershipRefusal),
+    ("unverified ownership failures cannot authorize continuing the run", UnsafeOwnershipRefusal),
+    ("successful ownership hooks cannot silently invalidate earlier targets", OwnershipHookChanges),
     ("partial deletion failure retains border repairs before zone state changes", PartialDeletionBorders),
     ("group deletion completes queued native removals before releasing any member", GroupDeletionOrder),
     ("group deletion callback failures leave generation state unchanged", GroupDeletionFailure),
@@ -706,7 +709,7 @@ static void AttachmentChanges()
         Throws<InvalidOperationException>(() => new ProbeReset().Run(default));
         True(GameWorld.IsGenerated(default) && child.Valid);
         Equal(mode is "denied" or "queue" or "late" ? 1 : 0, child.InternalOwnershipAttempts);
-        Equal(mode == "late", ZDOMan.instance.DestructionQueue.Contains(child.m_uid));
+        True(!ZDOMan.instance.DestructionQueue.Contains(child.m_uid));
     }
 }
 
@@ -722,6 +725,96 @@ static void NoGeneralOwnershipOverride()
         ExpectFatalDeletion(plan.Delete, "non-attachment or radius");
         Equal(0, child.InternalOwnershipAttempts);
         True(child.Valid && GameWorld.IsGenerated(default));
+    }
+}
+
+static void ZoneOwnershipRefusal()
+{
+    foreach (var mode in new[] { "plain", "scene", "group", "retain", "spawned" })
+    {
+        Reset();
+        var anchor = new Vector2s(0, 0);
+        var neighbor = new Vector2s(1, 0);
+        var grouped = mode == "group";
+        var sectors = new HashSet<Vector2s> { anchor };
+        if (grouped) sectors.Add(neighbor);
+        foreach (var sector in sectors) ZoneSystem.instance.AddGenerated(sector);
+        ZoneSystem.instance.m_locationInstances[anchor] = new() { m_placed = true };
+        var first = new ZDO(11, "_TerrainCompiler", new());
+        var refused = new ZDO(12, "boulder", new(grouped ? 64 : 0, 0, 0)) { RedirectOwner = _ => 71 };
+        if (mode == "spawned") first.Spawned = refused.m_uid;
+        ZDOMan.instance.Add(first); ZDOMan.instance.Add(refused);
+        if (mode == "scene") ZNetScene.instance.Add(refused, new ZNetView(refused));
+        ZDOMan.instance.DestructionQueue.Add(new(777));
+        var logs = new List<string>();
+        var op = new ProbeReset(new()
+        {
+            ZoneGroups = grouped ? new Dictionary<Vector2s, HashSet<Vector2s>> { [anchor] = sectors } : null,
+            RetainObject = mode == "retain" ? _ => false : null, Warn = logs.Add
+        });
+        try { op.Run(anchor); throw new Exception("Expected local ownership refusal."); }
+        catch (ZoneResetResidualException error)
+        {
+            True(ReferenceEquals(error.Owner, op) && sectors.SetEquals(error.Zones) && error.BeforeDeletion);
+        }
+        True(first.Valid && refused.Valid && sectors.All(GameWorld.IsGenerated));
+        True(ZoneSystem.instance.m_locationInstances[anchor].m_placed);
+        Equal(0, refused.InternalOwnershipAttempts); Equal(0, ZNetScene.instance.DestroyCalls);
+        True(ZDOMan.instance.DestructionQueue.SequenceEqual([new ZDOID(777)]));
+        True(logs.Any(line => line.Contains("ownership") && line.Contains(refused.m_uid.ToString())));
+        refused.RedirectOwner = null;
+        True(op.Run(anchor));
+        True(!first.Valid && !refused.Valid);
+    }
+}
+
+static void UnsafeOwnershipRefusal()
+{
+    foreach (var mode in new[] { "peer", "external", "registry", "new-object", "loading", "queued", "threw", "moved", "rewrite", "view" })
+    {
+        Reset();
+        ZoneSystem.instance.AddGenerated(default);
+        var item = new ZDO(1, "tree", new());
+        ZDOMan.instance.Add(item);
+        if (mode == "rewrite") ZDOMan.instance.DestructionQueue.Add(new(48));
+        if (mode == "view") ZNetScene.instance.Add(item, new ZNetView(item));
+        item.RedirectOwner = _ =>
+        {
+            if (mode == "peer") ZNet.instance.Peers.Add(new() { m_characterID = item.m_uid });
+            if (mode == "external") ZDOMan.instance.DestructionQueue.Add(new(456));
+            if (mode == "registry") ZNetScene.instance = new();
+            if (mode == "new-object") ZDOMan.instance.Add(new ZDO(3, "new", new()));
+            if (mode == "loading") ZoneSystem.instance.SetLoadingInZone(item);
+            if (mode == "queued") ZDOMan.instance.DestructionQueue.Add(item.m_uid);
+            if (mode == "threw") throw new InvalidOperationException("foreign prefix failed");
+            if (mode == "moved") item.SetPosition(new(128, 0, 0));
+            if (mode == "rewrite") ZDOMan.instance.DestructionQueue[0] = new(49);
+            if (mode == "view") ZNetScene.instance.Add(item, new ZNetView(item));
+            return 77;
+        };
+        ExpectFatalDeletion(() => new ProbeReset().Run(default), mode);
+        True(item.Valid && GameWorld.IsGenerated(default));
+        Equal(0, item.InternalOwnershipAttempts);
+    }
+}
+
+static void OwnershipHookChanges()
+{
+    foreach (var mode in new[] { "stale", "player", "lost", "queue" })
+    {
+        Reset();
+        ZoneSystem.instance.AddGenerated(default);
+        var first = new ZDO(11, "tree", new());
+        var last = new ZDO(12, "ore", new());
+        ZDOMan.instance.Add(first); ZDOMan.instance.Add(last);
+        if (mode == "stale") first.RedirectOwner = id => { ZDOMan.instance.Add(new(12, "ore", new())); return id; };
+        if (mode == "player") last.RedirectOwner = id => { ZNet.instance.Players.Add(new() { m_characterID = first.m_uid }); return id; };
+        if (mode == "lost") last.RedirectOwner = id => { first.Owner = 99; return id; };
+        if (mode == "queue") ZDOMan.instance.SuppressDestroy = _ => true;
+        ExpectFatalDeletion(() => new ProbeReset().Run(default), mode);
+        True(GameWorld.IsGenerated(default) && first.Valid && last.Valid);
+        Equal(0, ZDOMan.instance.Destroyed.Count);
+        if (mode == "stale") Equal(0L, last.Owner);
     }
 }
 

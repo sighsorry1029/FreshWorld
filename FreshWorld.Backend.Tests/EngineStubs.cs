@@ -154,6 +154,7 @@ internal static class Fake
     public static Action<Vector2s>? OnLocationPlaced;
     public static string? ThrowOnZone;
     public static Vector2s? ResidualZone;
+    public static bool OwnershipRefused;
     public static string? ThrowOnStart;
     public static bool LoadOnPoke = true;
     public static bool HoldSave;
@@ -177,6 +178,7 @@ internal static class Fake
         OnMetadataDiagnostics = null; MetadataDiagnosticSamples = 0; MetadataLoading = null; MetadataProgress = null;
         ResetGroundHeight = null; OnLocationPlaced = null;
         ResidualZone = null;
+        OwnershipRefused = false;
         LoadOnPoke = true; HoldSave = false; IgnoreSave = false; SaveError = null;
         BorderRepairs = 0; LoadReleases = 0;
         ReleaseFailures = new();
@@ -413,7 +415,7 @@ namespace FreshWorld.Engine
             if (Fake.ResidualZone == zone)
             {
                 Fake.Calls.Add($"zones.residual:{zone.x}");
-                throw new ZoneResetResidualException(this, sectors, new InvalidOperationException("not queued"));
+                throw new ZoneResetResidualException(this, sectors, new InvalidOperationException("not queued"), Fake.OwnershipRefused);
             }
             Fake.Calls.Add($"zones.change:{zone.x}");
             foreach (var sector in sectors)

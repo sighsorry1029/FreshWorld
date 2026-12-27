@@ -1104,6 +1104,7 @@ static void FailedGroupNoFallback()
 static void ResidualExclusions()
 {
     foreach (var grouped in new[] { false, true })
+    foreach (var beforeDeletion in new[] { false, true })
     {
         Fake.Reset();
         Fake.AddZone(-8, location: null);
@@ -1112,6 +1113,7 @@ static void ResidualExclusions()
         Fake.AddZone(8, marker: true, location: "other"); // A normal protection skip remains eligible for both supplements.
         ZoneSystem.instance.m_vegetation.Add(new("copper"));
         Fake.ResidualZone = new(0, 0);
+        Fake.OwnershipRefused = beforeDeletion;
         var options = MultiZoneOptions(mapped: grouped);
         options.LocationIds = ["cave", "other"];
         options.LocationSafeZones = options.VegetationSafeZones = 0;
@@ -1122,7 +1124,9 @@ static void ResidualExclusions()
         Sequence([8], Changed("locations"));
         Sequence([8], Changed("vegetation"));
         var unit = grouped ? Fake.Arguments["zones"].ZoneGroups![new(0, 0)] : new HashSet<Vector2s> { new(0, 0) };
-        True(run.Exclusions?.Contains("Completed zone resets: 2. Units skipped after deletion started: 1. Possibly changed zones: " + unit.Count + ".") == true);
+        var reason = beforeDeletion ? "before deletion due to ownership refusal" : "after deletion started";
+        var label = beforeDeletion ? "Excluded zones" : "Possibly changed zones";
+        True(run.Exclusions?.Contains($"Completed zone resets: 2. Units skipped {reason}: 1. {label}: {unit.Count}.") == true);
         foreach (var sector in unit)
         {
             True(GameWorld.IsGenerated(sector));
