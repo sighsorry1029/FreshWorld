@@ -119,9 +119,10 @@ internal static class GameWorld
             plan?.RecordQueueFailure(error, remaining, pending);
             throw error;
         }
-        foreach (var id in remaining)
+        foreach (var id in plan?.CompletionOrder(remaining) ?? remaining)
         {
             // A prior native callback may move or protect a later object in this snapshot.
+            plan?.ValidateAttachmentForCompletion(id);
             if (ObjectsById(manager).TryGetValue(id, out var current) && current.IsValid() &&
                 (!(plan?.InScope(current) ?? zones.Contains(ZoneSystem.GetZone(current.GetPosition()))) ||
                  (plan != null && !plan.Matches(current)) ||
@@ -142,16 +143,19 @@ internal static class GameWorld
         private sealed class Entry
         {
             internal readonly ZDO Object;
-            internal readonly ZDOID Id, Spawned;
+            internal readonly ZDOID Id, Spawned, AttachedTo;
             internal readonly int Prefab;
             internal readonly Vector3 Position;
             internal readonly bool PendingBefore;
             internal readonly bool Retained;
             internal string DeletePath = "not-attempted";
-            internal Entry(ZDO zdo, HashSet<ZDOID> pending, bool retained)
+            internal int AttachmentDepth;
+            internal bool AttachmentStarted;
+            internal Entry(ZDO zdo, HashSet<ZDOID> pending, bool retained, bool zoneReset)
             {
                 Object = zdo; Id = zdo.m_uid; Prefab = zdo.GetPrefab(); Position = zdo.GetPosition();
                 Spawned = zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.Spawned);
+                AttachedTo = zoneReset ? zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.SyncTransform) : ZDOID.None;
                 PendingBefore = pending.Contains(Id); Retained = retained;
             }
             internal bool Matches(ZDO zdo) => ReferenceEquals(Object, zdo) && zdo.m_uid == Id &&
@@ -166,6 +170,8 @@ internal static class GameWorld
         private readonly Func<ZDO, bool>? retain;
         private readonly HashSet<ZDO> additional;
         private readonly Func<ZDO, bool>? selection;
+        private List<Entry>? attachments;
+        private Func<ZDO, bool>? attachmentFilter;
         private readonly ZDOMan manager = ZDOMan.instance;
         private readonly ZoneSystem world = ZoneSystem.instance;
         private readonly ZNetScene scene = ZNetScene.instance;
@@ -211,8 +217,9 @@ internal static class GameWorld
             if (!zdo.IsValid() || entries.ContainsKey(zdo.m_uid)) return;
             // For a radius reset, ordinary objects outside the circle remain by definition.
             var retained = !InScope(zdo) || retain?.Invoke(zdo) == true;
-            var entry = new Entry(zdo, pending, retained);
+            var entry = new Entry(zdo, pending, retained, selection == null);
             entries.Add(entry.Id, entry);
+            if (entry.AttachedTo != ZDOID.None) (attachments ??= new()).Add(entry);
             // Include linked objects even if a mod has omitted them from the sector index; cycles terminate by ID.
             if (entry.Spawned != ZDOID.None && ObjectsById(ZDOMan.instance).TryGetValue(entry.Spawned, out var child) && InScope(child)) Capture(child, pending);
         }
@@ -248,26 +255,115 @@ internal static class GameWorld
                     if (!Matches(zdo)) throw new InvalidOperationException("An unplanned object appeared in a location zone group before deletion.");
         }
 
+        private bool SameHostSession() =>
+            network != null && ReferenceEquals(network, ZNet.instance) && network.IsServer() && !network.HaveStopped &&
+            network.GetWorldUID() == worldUid && ZDOMan.GetSessionID() == sessionId &&
+            ReferenceEquals(manager, ZDOMan.instance) && ReferenceEquals(world, ZoneSystem.instance) &&
+            ReferenceEquals(scene, ZNetScene.instance);
+
+        // Only full zone resets may claim an attachment. Never extend the deletion scope along a link.
+        internal void ValidateZoneAttachments(Func<ZDO, bool>? canDelete)
+        {
+            if (attachments == null) return;
+            attachmentFilter = canDelete;
+            foreach (var entry in attachments)
+            {
+                if (entry.Retained)
+                {
+                    if (!entries.TryGetValue(entry.AttachedTo, out var host) || host.Retained) continue;
+                }
+                else if (AttachmentInPlan(entry)) continue;
+                throw new DungeonResetBlockedException($"Zone {ZoneSystem.GetZone(entry.Position)} skipped before deletion: unsafe attachment {entry.Id} -> {entry.AttachedTo}.");
+            }
+        }
+
+        private bool AttachmentInPlan(Entry child)
+        {
+            if (!SameHostSession()) return false;
+            var seen = new HashSet<ZDOID>();
+            var entry = child;
+            while (seen.Add(entry.Id))
+            {
+                // A parent already queued by this plan is still live until CompleteZoneDeletions.
+                if (entry.PendingBefore || entry.Retained || !zones.Contains(ZoneSystem.GetZone(entry.Position)) ||
+                    !ObjectsById(manager).TryGetValue(entry.Id, out var current) || !current.IsValid() ||
+                    !entry.Matches(current) || current.GetConnectionZDOID(ZDOExtraData.ConnectionType.SyncTransform) != entry.AttachedTo ||
+                    MustRetain(current) || ProtectionReason(current) != null || attachmentFilter?.Invoke(current) == false)
+                    return false;
+                if (entry.AttachedTo == ZDOID.None)
+                {
+                    child.AttachmentDepth = seen.Count - 1;
+                    return true;
+                }
+                if (!entries.TryGetValue(entry.AttachedTo, out entry)) return false;
+            }
+            return false;
+        }
+
+        // A mod's parent-destruction hook may detach and move children that are still alive.
+        internal IEnumerable<ZDOID> CompletionOrder(ZDOID[] remaining) => attachments == null
+            ? remaining : remaining.OrderByDescending(id => entries[id].AttachmentDepth);
+
+        internal void ValidateAttachmentForCompletion(ZDOID id)
+        {
+            if (attachments == null) return;
+            var entry = entries[id];
+            if (entry.AttachedTo != ZDOID.None && (!entry.Object.IsOwner() || !AttachmentInPlan(entry)))
+                throw new InvalidOperationException($"Attachment {id} changed before native deletion.");
+        }
+
+        internal bool TakeOwnership(ZDO zdo)
+        {
+            var entry = entries[zdo.m_uid];
+            // A Spawned edge can reach the same attachment before its own turn.
+            if (entry.AttachmentStarted) return false;
+            entry.DeletePath = "SetOwner";
+            if (entry.AttachedTo == ZDOID.None)
+            {
+                zdo.SetOwner(ZDOMan.GetSessionID());
+                return true;
+            }
+            entry.AttachmentStarted = true;
+            if (!AttachmentInPlan(entry))
+                throw new InvalidOperationException($"Attachment {entry.Id} changed before ownership transfer.");
+            zdo.SetOwner(sessionId);
+            if (!AttachmentInPlan(entry))
+                throw new InvalidOperationException($"Attachment {entry.Id} changed during ownership transfer.");
+            if (!zdo.IsOwner())
+            {
+                // An attachment mod can redirect SetOwner. Retry once on this object only.
+                zdo.SetOwnerInternal(sessionId);
+                if (!zdo.IsOwner() || zdo.GetOwner() != sessionId || !AttachmentInPlan(entry))
+                    throw new InvalidOperationException($"Could not safely claim attached object {entry.Id} for deletion.");
+                // Match the server-side revision and save bookkeeping of SetOwner.
+                zdo.OwnerRevision++;
+                manager.SetDirtySector(zdo);
+            }
+            return true;
+        }
+
+        private bool WithinPlan(ZDO zdo) => entries.TryGetValue(zdo.m_uid, out var entry) && !entry.Retained &&
+            entry.Matches(zdo) && InScope(zdo) && !MustRetain(zdo);
+
+        internal void Deleting(ZDO zdo, string path)
+        {
+            if (!WithinPlan(zdo) || ProtectionReason(zdo) != null)
+                throw new InvalidOperationException("A planned object changed during location zone group deletion.");
+            entries[zdo.m_uid].DeletePath = path;
+        }
+
         internal void Delete()
         {
             Stage = "Delete";
             executionUtc = DateTime.UtcNow;
-            bool WithinPlan(ZDO zdo) => entries.TryGetValue(zdo.m_uid, out var entry) && !entry.Retained &&
-                entry.Matches(zdo) && InScope(zdo) && !MustRetain(zdo);
-            void Deleting(ZDO zdo, string path)
-            {
-                // RemoveZDO already checked both predicates immediately before the ownership callback.
-                if (path != "SetOwner" && (!WithinPlan(zdo) || ProtectionReason(zdo) != null))
-                    throw new InvalidOperationException("A planned object changed during location zone group deletion.");
-                entries[zdo.m_uid].DeletePath = path;
-            }
+            Func<ZDO, bool> withinPlan = WithinPlan;
             foreach (var entry in entries.Values)
             {
                 if (entry.Retained) continue;
                 if (!ObjectsById(ZDOMan.instance).TryGetValue(entry.Id, out var current) || !current.IsValid()) continue;
                 if (!entry.Matches(current)) throw new InvalidOperationException("A planned object was replaced during location zone group deletion.");
                 if (retain?.Invoke(current) == true) throw new InvalidOperationException("A planned object became retained during reset; regeneration was not enabled.");
-                RemoveZDO(current, null, epicLoot, bounties, absolute, WithinPlan, Deleting);
+                RemoveZDO(current, null, epicLoot, bounties, absolute, withinPlan, this);
             }
             Stage = "PostDelete";
             CompleteZoneDeletions(zones, epicLoot, bounties, absolute, this);
@@ -287,11 +383,7 @@ internal static class GameWorld
         internal bool CanIsolate(Exception error, HashSet<Vector2s> surface)
         {
             if (!ReferenceEquals(error, queueFailure) || selection != null || additional.Count != 0 ||
-                !allGeneratedAtCapture || !zones.SetEquals(surface) ||
-                network == null || !ReferenceEquals(network, ZNet.instance) || !network.IsServer() || network.HaveStopped ||
-                network.GetWorldUID() != worldUid || ZDOMan.GetSessionID() != sessionId ||
-                !ReferenceEquals(manager, ZDOMan.instance) || !ReferenceEquals(world, ZoneSystem.instance) ||
-                !ReferenceEquals(scene, ZNetScene.instance)) return false;
+                !allGeneratedAtCapture || !zones.SetEquals(surface) || !SameHostSession()) return false;
 
             // Run only after a queue failure. An unknown side effect, a new load, or a changed
             // generation/placement record prevents treating this as a local skip.
@@ -464,39 +556,39 @@ internal static class GameWorld
         RemoveZDO(zdo, null, protectEpicLoot, protectEpicLootBounties, alwaysProtected, withinScope);
 
     private static void RemoveZDO(ZDO zdo, HashSet<ZDOID>? visited, bool protectEpicLoot, bool protectEpicLootBounties, AlwaysProtectedObjects? alwaysProtected,
-        Func<ZDO, bool>? withinScope, Action<ZDO, string>? deleting = null)
+        Func<ZDO, bool>? withinScope, ZoneDeletionPlan? plan = null)
     {
         if (zdo == null || !zdo.IsValid() || (withinScope != null && !withinScope(zdo)) ||
             DeletionProtectionReason(zdo, protectEpicLoot, protectEpicLootBounties, alwaysProtected) != null) return;
         if (visited != null && !visited.Add(zdo.m_uid)) return;
         var manager = ZDOMan.instance;
-        if (deleting != null)
+        if (plan != null)
         {
-            deleting(zdo, "SetOwner");
             if (SceneInstances(ZNetScene.instance).TryGetValue(zdo, out var mapped) && mapped != null &&
                 !IsNativeDestroyTarget(zdo, mapped))
                 throw new InvalidOperationException($"Scene view for planned ZDO {zdo.m_uid} has a different native destruction target.");
+            if (!plan.TakeOwnership(zdo)) return;
         }
-        zdo.SetOwner(ZDOMan.GetSessionID());
+        else zdo.SetOwner(ZDOMan.GetSessionID());
         var spawned = zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.Spawned);
         if (spawned != ZDOID.None && ObjectsById(manager).TryGetValue(spawned, out var child) && child != zdo)
         {
             // A corrupt/modded connection cycle must not recurse forever while cleaning a zone.
             visited ??= new HashSet<ZDOID> { zdo.m_uid };
-            RemoveZDO(child, visited, protectEpicLoot, protectEpicLootBounties, alwaysProtected, withinScope, deleting);
+            RemoveZDO(child, visited, protectEpicLoot, protectEpicLootBounties, alwaysProtected, withinScope, plan);
         }
         if (!zdo.IsValid()) return;
         var scene = ZNetScene.instance;
         if (SceneInstances(scene).TryGetValue(zdo, out var view) && view != null)
         {
-            deleting?.Invoke(zdo, "ZNetScene.Destroy");
-            if (deleting != null && !IsNativeDestroyTarget(zdo, view))
+            plan?.Deleting(zdo, "ZNetScene.Destroy");
+            if (plan != null && !IsNativeDestroyTarget(zdo, view))
                 throw new InvalidOperationException($"Scene view for planned ZDO {zdo.m_uid} changed before native destruction.");
             scene.Destroy(view.gameObject);
         }
         else
         {
-            deleting?.Invoke(zdo, "ZDOMan.DestroyZDO");
+            plan?.Deleting(zdo, "ZDOMan.DestroyZDO");
             manager.DestroyZDO(zdo);
         }
     }

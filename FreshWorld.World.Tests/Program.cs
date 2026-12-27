@@ -97,6 +97,11 @@ var tests = new (string Name, Action Body)[]
     ("naturally loading zones are never claimed or released", ExistingLoad),
     ("a player entering a manual zone keeps it loaded", PlayerEnters),
     ("zone reset updates generation/location state and all eight repair edges", ResetZoneAndBorders),
+    ("zone deletion retries redirected attachment ownership only when needed", AttachedZoneDeletion),
+    ("linked sectors finish nested attachments before destroying their hosts", AttachedGroupOrder),
+    ("unsafe attachments stop before the first zone mutation", UnsafeAttachments),
+    ("attachment retries fail closed on changed state and native refusal", AttachmentChanges),
+    ("ordinary non-owners and radius-only deletion never get an internal ownership retry", NoGeneralOwnershipOverride),
     ("partial deletion failure retains border repairs before zone state changes", PartialDeletionBorders),
     ("group deletion completes queued native removals before releasing any member", GroupDeletionOrder),
     ("group deletion callback failures leave generation state unchanged", GroupDeletionFailure),
@@ -592,6 +597,132 @@ static void TerrainRebuild()
     GameWorld.RecalculateTerrain();
     True(!map.HasBuildData); Equal(1, map.Pokes);
     Equal(1, map.LastDelay); Equal(false, map.LastPaintOnly);
+}
+
+static (ZDO child, ZDO parent) AttachedPair(bool parentFirst = false)
+{
+    var parent = new ZDO(1, "host", new());
+    var child = new ZDO(2, "Tick", new()) { Persistent = true, AttachedTo = parent.m_uid, RedirectOwner = _ => 1 };
+    ZoneSystem.instance.AddGenerated(default);
+    var manager = ZDOMan.instance;
+    manager.DeferDeletion = true;
+    manager.SuppressDestroy = zdo => !zdo.IsOwner();
+    manager.Add(parentFirst ? parent : child);
+    manager.Add(parentFirst ? child : parent);
+    return (child, parent);
+}
+
+static void AttachedZoneDeletion()
+{
+    foreach (var mode in new[] { "plain", "owner", "group", "scene", "spawned" })
+    {
+        Reset();
+        var (child, parent) = AttachedPair(parentFirst: mode is "group" or "spawned");
+        var args = new OperationParameters();
+        if (mode == "owner") child.RedirectOwner = null;
+        if (mode == "scene") ZNetScene.instance.Add(child, new ZNetView(child));
+        if (mode == "spawned") parent.Spawned = child.m_uid;
+        if (mode == "group")
+        {
+            args.ZoneGroups = new Dictionary<Vector2s, HashSet<Vector2s>> { [default] = [default] };
+            args.CanDeleteObject = _ => false; // Group members are reserved from individual resets.
+        }
+        True(new ProbeReset(args).Run(default));
+        True(!GameWorld.IsGenerated(default) && !child.Valid && !parent.Valid);
+        Equal(mode == "owner" ? 0 : 1, child.InternalOwnershipAttempts);
+        Equal(mode != "owner", ZDOMan.instance.Dirtied.Contains(child));
+        Equal(0, parent.InternalOwnershipAttempts);
+        Equal(1, ZDOMan.instance.DestructionQueue.Count(id => id == child.m_uid));
+        Equal(1, ZDOMan.instance.DestructionQueue.Count(id => id == parent.m_uid));
+    }
+}
+
+static void AttachedGroupOrder()
+{
+    var (child, parent) = AttachedPair(parentFirst: true);
+    var neighbor = new Vector2s(1, 0);
+    ZoneSystem.instance.AddGenerated(neighbor);
+    var leaf = new ZDO(3, "parasite", new(64, 0, 0)) { AttachedTo = child.m_uid, RedirectOwner = _ => 1 };
+    ZDOMan.instance.Add(leaf);
+    var order = new List<ZDO>();
+    ZDOMan.instance.AfterDestroy = obj =>
+    {
+        True(GameWorld.IsGenerated(default) && GameWorld.IsGenerated(neighbor));
+        order.Add(obj);
+    };
+    var reset = new ProbeReset(new()
+    {
+        ZoneGroups = new Dictionary<Vector2s, HashSet<Vector2s>> { [default] = [default, neighbor] }
+    });
+    True(reset.Run(default));
+    True(order.SequenceEqual([leaf, child, parent]));
+    True(!GameWorld.IsGenerated(default) && !GameWorld.IsGenerated(neighbor));
+}
+
+static void UnsafeAttachments()
+{
+    foreach (var mode in new[] { "external", "cycle", "retained", "retained-child", "pending", "chain", "missing", "client" })
+    {
+        Reset();
+        var (child, parent) = AttachedPair(parentFirst: true);
+        var args = new OperationParameters();
+        switch (mode)
+        {
+            case "external": parent.SetPosition(new(128, 0, 0)); break;
+            case "cycle": parent.AttachedTo = child.m_uid; break;
+            case "retained": args.RetainObject = obj => obj == parent; break;
+            case "retained-child": args.RetainObject = obj => obj == child; break;
+            case "pending": ZDOMan.instance.DestructionQueue.Add(parent.m_uid); break;
+            case "chain":
+                var player = new ZDO(3, "Player", new(128, 0, 0));
+                ZDOMan.instance.Add(player); parent.AttachedTo = player.m_uid; break;
+            case "missing": child.AttachedTo = new ZDOID(999); break;
+            case "client": ZNet.instance.Server = false; break;
+        }
+        Throws<DungeonResetBlockedException>(() => new ProbeReset(args).Run(default));
+        True(GameWorld.IsGenerated(default) && child.Valid && parent.Valid);
+        Equal(0L, child.Owner); Equal(0L, parent.Owner);
+        Equal(0, ZDOMan.instance.Destroyed.Count);
+    }
+}
+
+static void AttachmentChanges()
+{
+    foreach (var mode in new[] { "player", "replaced", "relinked", "session", "denied", "queue", "late" })
+    {
+        Reset();
+        var (child, parent) = AttachedPair();
+        child.RedirectOwner = _ =>
+        {
+            if (mode == "player") ZNet.instance.Peers.Add(new() { m_characterID = parent.m_uid });
+            if (mode == "replaced") ZDOMan.instance.Add(new ZDO(1, "host", new()));
+            if (mode == "relinked") child.AttachedTo = ZDOID.None;
+            if (mode == "session") ZNet.instance.Uid++;
+            return 1;
+        };
+        child.RejectInternalOwner = mode == "denied";
+        if (mode == "queue") ZDOMan.instance.SuppressDestroy = obj => obj == child;
+        if (mode == "late") parent.RedirectOwner = id => { child.AttachedTo = ZDOID.None; return id; };
+        Throws<InvalidOperationException>(() => new ProbeReset().Run(default));
+        True(GameWorld.IsGenerated(default) && child.Valid);
+        Equal(mode is "denied" or "queue" or "late" ? 1 : 0, child.InternalOwnershipAttempts);
+        Equal(mode == "late", ZDOMan.instance.DestructionQueue.Contains(child.m_uid));
+    }
+}
+
+static void NoGeneralOwnershipOverride()
+{
+    foreach (var radius in new[] { true, false })
+    {
+        Reset();
+        var (child, _) = AttachedPair();
+        if (!radius) child.AttachedTo = ZDOID.None;
+        var plan = new GameWorld.ZoneDeletionPlan([default], true, false, null, selectObject: radius ? _ => true : null);
+        plan.Capture();
+        ExpectFatalDeletion(plan.Delete, "non-attachment or radius");
+        Equal(0, child.InternalOwnershipAttempts);
+        True(child.Valid && GameWorld.IsGenerated(default));
+    }
 }
 
 static void GroupDeletionOrder()

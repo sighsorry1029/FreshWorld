@@ -23,9 +23,11 @@ internal class ResetZones : ZoneOperation
         var surface = members ?? new HashSet<Vector2s> { zone };
         var dungeon = Args.PrepareDungeonReset?.Invoke(surface);
         var retain = dungeon?.RetainObject ?? Args.RetainObject;
-        if (grouped || dungeon != null || retain != null)
+        // Attached objects need a verified deletion plan even in an otherwise ordinary zone.
+        var objects = grouped || dungeon != null || retain != null ? null : GameWorld.GetZDOs(zone);
+        if (objects == null || objects.Exists(zdo => zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.SyncTransform) != ZDOID.None))
         {
-            if (!grouped && Args.CanDeleteObject != null && GameWorld.GetZDOs(zone).Any(zdo => !Args.CanDeleteObject(zdo) && retain?.Invoke(zdo) != true))
+            if (!grouped && Args.CanDeleteObject != null && (objects ?? GameWorld.GetZDOs(zone)).Any(zdo => !Args.CanDeleteObject(zdo) && retain?.Invoke(zdo) != true))
                 throw new DungeonResetBlockedException($"Zone {zone} contains excluded objects; regeneration was skipped.");
             var plan = new GameWorld.ZoneDeletionPlan(surface, Args.ProtectEpicLoot, Args.ProtectEpicLootBounties,
                 Args.AlwaysProtected, retain, dungeon?.AdditionalObjects);
@@ -34,11 +36,14 @@ internal class ResetZones : ZoneOperation
                 plan.Capture();
                 dungeon?.Validate();
                 plan.Validate(); // Immediately before the first ownership/deletion/border mutation.
+                // Group members are reserved from individual resets and authorized as a unit.
+                plan.ValidateZoneAttachments(grouped ? null : Args.CanDeleteObject);
                 OnMutationStarting();
                 foreach (var sector in surface) RecordBorders(sector);
                 plan.Delete();
                 dungeon?.Complete();
             }
+            catch (DungeonResetBlockedException) when (plan.Stage == "Preflight") { throw; }
             catch (Exception error)
             {
                 var reported = plan.ReportFailure(Args.Warn ?? Log, Args.RunId, zone, grouped, error);
@@ -59,7 +64,7 @@ internal class ResetZones : ZoneOperation
         }
         OnMutationStarting();
         RecordBorders(zone);
-        ClearObjects(zone, Args.CanDeleteObject);
+        ClearObjects(zone, objects, Args.CanDeleteObject);
         ReleaseGeneration(zone);
         return true;
     }
@@ -80,9 +85,9 @@ internal class ResetZones : ZoneOperation
         AddBorder(zone.x - 1, zone.y + 1, BorderDirection.SouthEast);
     }
 
-    private void ClearObjects(Vector2s zone, Func<ZDO, bool>? withinScope)
+    private void ClearObjects(Vector2s zone, List<ZDO> objects, Func<ZDO, bool>? withinScope)
     {
-        foreach (var zdo in GameWorld.GetZDOs(zone))
+        foreach (var zdo in objects)
         {
             if (zdo == null || !zdo.IsValid()) continue;
             if (ZoneSystem.GetZone(zdo.GetPosition()) == zone) GameWorld.RemoveZDO(zdo, Args.ProtectEpicLoot, Args.ProtectEpicLootBounties, Args.AlwaysProtected, withinScope);

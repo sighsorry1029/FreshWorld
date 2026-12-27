@@ -47,7 +47,7 @@ public static class HashExtensions
         }
     }
 }
-public static class ZDOExtraData { public enum ConnectionType { Spawned } }
+public static class ZDOExtraData { public enum ConnectionType { SyncTransform = 2, Spawned = 3 } }
 public static class ZDOVars { public static readonly int s_creator = "creator".GetStableHashCode(); }
 public class ZDO(long id, string prefab, Vector3 position)
 {
@@ -63,8 +63,12 @@ public class ZDO(long id, string prefab, Vector3 position)
     public ZDOID m_uid = new(id);
     public bool Valid = true;
     public long Owner;
+    public ushort OwnerRevision { get; set; }
+    public Func<long, long>? RedirectOwner;
+    public int InternalOwnershipAttempts;
+    public bool RejectInternalOwner;
     public long Creator;
-    public ZDOID Spawned;
+    public ZDOID Spawned, AttachedTo;
     public readonly Dictionary<int, string> Strings = new();
     public readonly Dictionary<int, int> Ints = new();
     public int GetInt(int key, int fallback = 0) => Ints.GetValueOrDefault(key, fallback);
@@ -83,8 +87,15 @@ public class ZDO(long id, string prefab, Vector3 position)
     public long GetLong(int key) => key == ZDOVars.s_creator ? Creator : 0;
     public Vector3 GetPosition() => position;
     public void SetPosition(Vector3 value) => position = value;
-    public void SetOwner(long owner) => Owner = owner;
-    public ZDOID GetConnectionZDOID(ZDOExtraData.ConnectionType kind) => Spawned;
+    public void SetOwner(long owner) => Owner = RedirectOwner?.Invoke(owner) ?? owner;
+    public void SetOwnerInternal(long owner)
+    {
+        InternalOwnershipAttempts++;
+        if (!RejectInternalOwner) Owner = owner;
+    }
+    public long GetOwner() => Owner;
+    public ZDOID GetConnectionZDOID(ZDOExtraData.ConnectionType kind) =>
+        kind == ZDOExtraData.ConnectionType.SyncTransform ? AttachedTo : Spawned;
 }
 public readonly record struct SimulationDistance(int NearSimulationDistance, int DistantSimulationDistance);
 public class ZDOMan
@@ -180,7 +191,12 @@ public class ZNetScene
     {
         DestroyCalls++;
         var entry = m_instances.Single(pair => ReferenceEquals(pair.Value.gameObject, go));
-        entry.Key.Valid = false;
+        if (ZDOMan.instance.DeferDeletion)
+        {
+            entry.Value.ResetZDO();
+            if (entry.Key.IsOwner()) ZDOMan.instance.DestroyZDO(entry.Key);
+        }
+        else entry.Key.Valid = false;
         UnityEngine.Object.Destroy(go);
         m_instances.Remove(entry.Key);
     }
