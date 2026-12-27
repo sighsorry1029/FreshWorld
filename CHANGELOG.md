@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.9
+
+- Fixed a zone reset failure when another mod redirects ownership of an attached object such as a Tick. FreshWorld retries only when the entire attachment chain can be safely removed together.
+- Zone resets now check ownership before deleting anything. If the server cannot take ownership and the failure is safely contained, FreshWorld skips that zone or linked group for the rest of the run and continues elsewhere. Skipped zones are eligible again on the next run.
+
 ## 1.2.8
 
 - **Back up your world before resetting sites.** Regular zone and location resets now protect CustomOcean and NewWorld sites even when `Sites` is disabled.
