@@ -12,6 +12,7 @@ internal class ResetZones : ZoneOperation
     private static readonly Action<Minimap, float> UpdateLocationPins =
         AccessTools.MethodDelegate<Action<Minimap, float>>(AccessTools.Method(typeof(Minimap), "UpdateLocationPins"));
     private readonly Dictionary<Vector2s, BorderDirection> _borders = new();
+    private GameWorld.ZoneDeletionPlan.Workspace? _workspace;
     private int _reset;
 
     public ResetZones(Action<string> log, OperationParameters args, HashSet<Vector2s>? candidates = null) : base(log, args, candidates) { }
@@ -23,20 +24,28 @@ internal class ResetZones : ZoneOperation
         var surface = members ?? new HashSet<Vector2s> { zone };
         var dungeon = Args.PrepareDungeonReset?.Invoke(surface);
         var retain = dungeon?.RetainObject ?? Args.RetainObject;
-        var objects = grouped || dungeon != null || retain != null ? null : GameWorld.GetZDOs(zone);
+        // A synchronous mod callback must never borrow the active plan's storage.
+        var workspace = _workspace ?? new();
+        _workspace = null;
         var plan = new GameWorld.ZoneDeletionPlan(surface, Args.ProtectEpicLoot, Args.ProtectEpicLootBounties,
-            Args.AlwaysProtected, retain, dungeon?.AdditionalObjects);
+            Args.AlwaysProtected, retain, dungeon?.AdditionalObjects, workspace: workspace);
         try
         {
-            if (objects != null && !objects.Exists(zdo => zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.SyncTransform) != ZDOID.None))
+            var objects = grouped ? null : GameWorld.ReadSector(zone, workspace.Sector);
+            if (objects != null && dungeon == null && retain == null &&
+                !objects.Exists(zdo => zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.SyncTransform) != ZDOID.None))
                 plan.CaptureSingle(zone, objects, Args.CanDeleteObject);
             else
             {
-                if (!grouped && Args.CanDeleteObject != null && (objects ?? GameWorld.GetZDOs(zone)).Any(zdo => !Args.CanDeleteObject(zdo) && retain?.Invoke(zdo) != true))
+                if (objects != null && Args.CanDeleteObject != null && objects.Exists(zdo => !Args.CanDeleteObject(zdo) && retain?.Invoke(zdo) != true))
                     throw new DungeonResetBlockedException($"Zone {zone} contains excluded objects; regeneration was skipped.");
-                plan.Capture();
-                dungeon?.Validate();
-                plan.Validate();
+                plan.CaptureSectors(objects);
+                // Capture validates its snapshot. Only a dungeon callback intervenes here.
+                if (dungeon != null)
+                {
+                    dungeon.Validate();
+                    plan.Validate();
+                }
                 // Group members are reserved from individual resets and authorized as a unit.
                 plan.ValidateZoneAttachments(grouped ? null : Args.CanDeleteObject);
             }
@@ -59,6 +68,10 @@ internal class ResetZones : ZoneOperation
             if (canIsolate)
                 throw new ZoneResetResidualException(this, surface.ToArray(), error, plan.OwnershipRefused);
             throw;
+        }
+        finally
+        {
+            _workspace = workspace.Release();
         }
         // A failure in dungeon finalization or in a later member's release is fatal.
         foreach (var sector in surface) ReleaseGeneration(sector);

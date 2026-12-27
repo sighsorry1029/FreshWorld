@@ -105,6 +105,8 @@ var tests = new (string Name, Action Body)[]
     ("local ownership refusals hold the whole unit before deleting anything", ZoneOwnershipRefusal),
     ("unverified ownership failures cannot authorize continuing the run", UnsafeOwnershipRefusal),
     ("successful ownership hooks cannot silently invalidate earlier targets", OwnershipHookChanges),
+    ("deletion callbacks cannot invalidate the next unloaded target unnoticed", UnloadedTargetChanges),
+    ("zone resets keep attachment, retention and refusal state local to each unit", ConsecutiveZoneResets),
     ("partial deletion failure retains border repairs before zone state changes", PartialDeletionBorders),
     ("group deletion completes queued native removals before releasing any member", GroupDeletionOrder),
     ("group deletion callback failures leave generation state unchanged", GroupDeletionFailure),
@@ -816,6 +818,78 @@ static void OwnershipHookChanges()
         Equal(0, ZDOMan.instance.Destroyed.Count);
         if (mode == "stale") Equal(0L, last.Owner);
     }
+}
+
+static void UnloadedTargetChanges()
+{
+    foreach (var mode in new[] { "player", "peer", "view", "owner", "spawned", "attached", "excluded", "retained" })
+    {
+        Reset();
+        ZoneSystem.instance.AddGenerated(default);
+        var first = new ZDO(11, "tree", new());
+        var next = new ZDO(12, "ore", new());
+        var manager = ZDOMan.instance;
+        manager.Add(first); manager.Add(next);
+        ZNet.instance.Players.Add(new() { m_characterID = new(88) });
+        ZNet.instance.Peers.Add(new() { m_characterID = new(99) });
+        var changed = false;
+        manager.AfterDestroy = obj =>
+        {
+            if (obj != first) return;
+            changed = true;
+            switch (mode)
+            {
+                case "player": ZNet.instance.Players[0] = new() { m_characterID = next.m_uid }; break;
+                case "peer": ZNet.instance.Peers[0].m_characterID = next.m_uid; break;
+                case "view": ZNetScene.instance.Add(next, new ZNetView(next)); break;
+                case "owner": next.Owner = 123; break;
+                case "spawned": next.Spawned = new(55); break;
+                case "attached": next.AttachedTo = new(66); break;
+            }
+        };
+        var op = new ProbeReset(new()
+        {
+            CanDeleteObject = obj => mode != "excluded" || !changed || obj != next,
+            RetainObject = mode == "retained" ? obj => changed && obj == next : null
+        });
+        ExpectFatalDeletion(() => op.Run(default), mode);
+        True(changed && next.Valid && GameWorld.IsGenerated(default));
+        True(manager.Destroyed.SequenceEqual([first]) && ZNetScene.instance.DestroyCalls == 0);
+    }
+}
+
+static void ConsecutiveZoneResets()
+{
+    var (child, parent) = AttachedPair(parentFirst: true);
+    var manager = ZDOMan.instance;
+    ZNetScene.instance.Add(child, new ZNetView(child));
+    var retained = new ZDO(3, "interior", new()) { Owner = 58 };
+    manager.Add(retained);
+    var args = new OperationParameters { RetainObject = obj => obj == retained };
+    var op = new ProbeReset(args);
+    True(op.Run(default));
+    True(!parent.Valid && !child.Valid && retained.Valid && retained.Owner == 58);
+    var pending = manager.DestructionQueue.ToArray();
+
+    var blocked = new Vector2s(1, 0);
+    ZoneSystem.instance.AddGenerated(blocked);
+    var refused = new ZDO(4, "ore", new(64, 0, 0)) { RedirectOwner = _ => 72 };
+    manager.Add(refused);
+    try { op.Run(blocked); throw new Exception("Expected isolated refusal."); }
+    catch (ZoneResetResidualException error) { True(error.BeforeDeletion && error.Zones.SequenceEqual([blocked])); }
+    True(manager.DestructionQueue.SequenceEqual(pending));
+
+    var next = new Vector2s(2, 0);
+    ZoneSystem.instance.AddGenerated(next);
+    var objects = Enumerable.Range(5, 2500).Select(id => new ZDO(id, "tree", new(128, 0, 0))).ToArray();
+    foreach (var obj in objects) manager.Add(obj);
+    True(op.Run(next));
+    True(objects.All(obj => !obj.Valid) && !GameWorld.IsGenerated(next));
+    True(manager.DestructionQueue.Skip(pending.Length).SequenceEqual(objects.Select(obj => obj.m_uid)));
+    True(refused.Valid && GameWorld.IsGenerated(blocked) && retained.Valid && retained.Owner == 58);
+    Equal(1, ZNetScene.instance.DestroyCalls);
+    refused.RedirectOwner = null;
+    True(op.Run(blocked) && !refused.Valid && !GameWorld.IsGenerated(blocked));
 }
 
 static void GroupDeletionOrder()

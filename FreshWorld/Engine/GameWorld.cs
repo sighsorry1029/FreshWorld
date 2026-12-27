@@ -55,9 +55,11 @@ internal static class GameWorld
     public static bool HasPendingZoneLoad(Vector2s zone) => LoadingObjects(ZoneSystem.instance).ContainsKey(zone);
 
     /// <summary>Returns a copy: deletion must not invalidate the live sector enumeration.</summary>
-    public static List<ZDO> GetZDOs(Vector2s zone)
+    public static List<ZDO> GetZDOs(Vector2s zone) => ReadSector(zone, new List<ZDO>());
+
+    internal static List<ZDO> ReadSector(Vector2s zone, List<ZDO> objects)
     {
-        var objects = new List<ZDO>();
+        objects.Clear();
         // 1.0 stores portals separately and shares sector 0 between out-of-map coordinates.
         // The public API includes both registries; filter its snapshot to the requested zone.
         ZDOMan.instance.FindSectorObjects(zone, new SimulationDistance(0, 0), objects);
@@ -140,22 +142,48 @@ internal static class GameWorld
     // Group-local snapshot only. No persistent cache, global scan, forced deletion or generation release.
     internal sealed class ZoneDeletionPlan
     {
-        private sealed class Entry
+        // Only storage is reused within a ResetZones operation. Each unit captures its own
+        // object identities, protection decisions, native queue and session.
+        internal sealed class Workspace
         {
-            internal readonly ZDO Object;
-            internal readonly ZNetView? View;
-            internal readonly ZDOID Id, Spawned, AttachedTo;
-            internal readonly int Prefab;
-            internal readonly Vector3 Position;
-            internal readonly bool PendingBefore;
-            internal readonly bool Retained;
+            private const int MaxReusableEntries = 2048;
+            internal readonly List<ZDO> Sector = new();
+            internal readonly Dictionary<ZDOID, Entry> Entries = new();
+            internal readonly Stack<Entry> Free = new();
+
+            internal Workspace? Release()
+            {
+                // A large group must not leave a large dictionary to clear for every later zone.
+                if (Entries.Count > MaxReusableEntries || Sector.Capacity > MaxReusableEntries) return null;
+                Sector.Clear();
+                foreach (var entry in Entries.Values)
+                {
+                    entry.Object = null!;
+                    entry.View = null;
+                    Free.Push(entry);
+                }
+                Entries.Clear();
+                return this;
+            }
+        }
+
+        internal sealed class Entry
+        {
+            internal ZDO Object = null!;
+            internal ZNetView? View;
+            internal ZDOID Id, Spawned, AttachedTo;
+            internal int Prefab;
+            internal Vector3 Position;
+            internal bool PendingBefore, Retained;
             internal string DeletePath = "not-attempted";
             internal int AttachmentDepth;
             internal bool DeletionStarted;
-            internal Entry(ZDO zdo, HashSet<ZDOID>? pending, bool retained, bool zoneReset)
+            internal void Initialize(ZDO zdo, HashSet<ZDOID>? pending, bool retained, bool zoneReset)
             {
+                DeletePath = "not-attempted"; AttachmentDepth = 0; DeletionStarted = false;
                 Object = zdo; Id = zdo.m_uid; Prefab = zdo.GetPrefab(); Position = zdo.GetPosition();
                 if (zoneReset) SceneInstances(ZNetScene.instance).TryGetValue(zdo, out View);
+                else View = null;
                 Spawned = zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.Spawned);
                 AttachedTo = zoneReset ? zdo.GetConnectionZDOID(ZDOExtraData.ConnectionType.SyncTransform) : ZDOID.None;
                 PendingBefore = pending?.Contains(Id) == true; Retained = retained;
@@ -168,7 +196,8 @@ internal static class GameWorld
         private readonly HashSet<Vector2s> zones;
         private readonly bool epicLoot, bounties;
         private readonly AlwaysProtectedObjects? absolute;
-        private readonly Dictionary<ZDOID, Entry> entries = new();
+        private readonly Dictionary<ZDOID, Entry> entries;
+        private readonly Workspace? workspace;
         private readonly Func<ZDO, bool>? retain;
         private readonly HashSet<ZDO> additional;
         private readonly Func<ZDO, bool>? selection;
@@ -195,9 +224,22 @@ internal static class GameWorld
         internal string Stage { get; private set; } = "Plan";
         internal bool OwnershipRefused => ownershipFailure != null;
         internal ZoneDeletionPlan(HashSet<Vector2s> group, bool protectEpicLoot, bool protectBounties, AlwaysProtectedObjects? alwaysProtected,
-            Func<ZDO, bool>? retainObject = null, IEnumerable<ZDO>? additionalObjects = null, Func<ZDO, bool>? selectObject = null)
-        { zones = new(group); epicLoot = protectEpicLoot; bounties = protectBounties; absolute = alwaysProtected;
-            retain = retainObject; additional = new(additionalObjects ?? Enumerable.Empty<ZDO>()); selection = selectObject; }
+            Func<ZDO, bool>? retainObject = null, IEnumerable<ZDO>? additionalObjects = null, Func<ZDO, bool>? selectObject = null,
+            Workspace? workspace = null)
+        {
+            zones = new(group); epicLoot = protectEpicLoot; bounties = protectBounties; absolute = alwaysProtected;
+            retain = retainObject; additional = new(additionalObjects ?? Enumerable.Empty<ZDO>()); selection = selectObject;
+            this.workspace = workspace;
+            entries = workspace?.Entries ?? new();
+        }
+
+        private Entry CaptureEntry(ZDO zdo, HashSet<ZDOID>? pending, bool retained)
+        {
+            var entry = workspace != null && workspace.Free.Count > 0 ? workspace.Free.Pop() : new Entry();
+            entry.Initialize(zdo, pending, retained, selection == null);
+            entries.Add(entry.Id, entry);
+            return entry;
+        }
 
         internal bool InScope(ZDO zdo) => additional.Contains(zdo) ||
             (zones.Contains(ZoneSystem.GetZone(zdo.GetPosition())) && (selection == null || selection(zdo)));
@@ -215,10 +257,9 @@ internal static class GameWorld
                 while (current != null && current.IsValid() && !Contains(current.m_uid) &&
                     canDelete?.Invoke(current) != false && ProtectionReason(current) == null)
                 {
-                    var entry = new Entry(current, null, false, true);
+                    var entry = CaptureEntry(current, null, false);
                     if (entry.AttachedTo != ZDOID.None)
                         throw new DungeonResetBlockedException($"Zone {zone} skipped before deletion: unindexed attachment {entry.Id}.");
-                    entries.Add(entry.Id, entry);
                     if (ZoneSystem.GetZone(entry.Position) != zone) additional.Add(current);
                     if (entry.Spawned == ZDOID.None || !ObjectsById(manager).TryGetValue(entry.Spawned, out current)) break;
                 }
@@ -232,13 +273,20 @@ internal static class GameWorld
                 (locationsAtCapture ??= new())[zone] = location;
         }
 
-        internal void Capture()
+        private List<ZDO> ReadSnapshot(Vector2s zone) =>
+            workspace == null ? GetZDOs(zone) : ReadSector(zone, workspace.Sector);
+
+        internal void Capture() => CaptureSectors(null);
+
+        internal void CaptureSectors(List<ZDO>? singleSector)
         {
+            if (singleSector != null && zones.Count != 1) throw new ArgumentException("Expected one sector.", nameof(singleSector));
             var pending = pendingAtCapture = new HashSet<ZDOID>(PendingDestruction(manager));
             foreach (var zone in zones)
             {
                 if (selection == null) CaptureGeneration(zone);
-                foreach (var zdo in GetZDOs(zone)) Capture(zdo, pending);
+                var objects = singleSector ?? ReadSnapshot(zone);
+                foreach (var zdo in objects) Capture(zdo, pending);
             }
             foreach (var zdo in additional) Capture(zdo, pending);
             Validate();
@@ -249,8 +297,7 @@ internal static class GameWorld
             if (!zdo.IsValid() || entries.ContainsKey(zdo.m_uid)) return;
             // For a radius reset, ordinary objects outside the circle remain by definition.
             var retained = !InScope(zdo) || retain?.Invoke(zdo) == true;
-            var entry = new Entry(zdo, pending, retained, selection == null);
-            entries.Add(entry.Id, entry);
+            var entry = CaptureEntry(zdo, pending, retained);
             if (entry.AttachedTo != ZDOID.None) (attachments ??= new()).Add(entry);
             // Include linked objects even if a mod has omitted them from the sector index; cycles terminate by ID.
             if (entry.Spawned != ZDOID.None && ObjectsById(ZDOMan.instance).TryGetValue(entry.Spawned, out var child) && InScope(child)) Capture(child, pending);
@@ -283,7 +330,7 @@ internal static class GameWorld
                     ProtectionReason(current) != null || (entry.Retained ? !IsRetained(current) : MustRetain(current)))
                     throw new InvalidOperationException("A location zone group object changed or is protected before deletion.");
             foreach (var zone in zones)
-                foreach (var zdo in GetZDOs(zone))
+                foreach (var zdo in ReadSnapshot(zone))
                     if (!Matches(zdo)) throw new InvalidOperationException("An unplanned object appeared in a location zone group before deletion.");
         }
 
@@ -293,9 +340,12 @@ internal static class GameWorld
             ReferenceEquals(manager, ZDOMan.instance) && ReferenceEquals(world, ZoneSystem.instance) &&
             ReferenceEquals(scene, ZNetScene.instance);
 
-        private bool UnchangedTarget(Entry entry, bool checkView = true)
+        private bool UnchangedTarget(Entry entry, bool checkView = true) =>
+            ObjectsById(manager).TryGetValue(entry.Id, out var current) && MatchesTarget(entry, current, checkView);
+
+        private bool MatchesTarget(Entry entry, ZDO current, bool checkView = true)
         {
-            if (!ObjectsById(manager).TryGetValue(entry.Id, out var current) || !current.IsValid() ||
+            if (!current.IsValid() ||
                 !entry.Matches(current) || current.GetConnectionZDOID(ZDOExtraData.ConnectionType.SyncTransform) != entry.AttachedTo ||
                 ProtectionReason(current) != null || (entry.Retained ? !IsRetained(current) :
                     !InScope(current) || MustRetain(current) || (single && zoneFilter?.Invoke(current) == false))) return false;
@@ -455,7 +505,7 @@ internal static class GameWorld
         {
             Stage = "Delete";
             executionUtc = DateTime.UtcNow;
-            Func<ZDO, bool> withinPlan = WithinPlan;
+            Func<ZDO, bool>? withinPlan = null;
             foreach (var entry in entries.Values)
             {
                 if (entry.Retained) continue;
@@ -465,9 +515,23 @@ internal static class GameWorld
                     if (single) throw new InvalidOperationException($"Object {entry.Id} disappeared during zone deletion.");
                     continue;
                 }
+                // No owner change, scene teardown or child recursion can run between this live
+                // check and DestroyZDO. Recheck each target after the previous native callback.
+                if (claimed && ReferenceEquals(entry.View, null) && entry.Spawned == ZDOID.None && entry.AttachedTo == ZDOID.None)
+                {
+                    if (!ReferenceEquals(manager, ZDOMan.instance) || !ReferenceEquals(scene, ZNetScene.instance) ||
+                        !MatchesTarget(entry, current) || !current.IsOwner())
+                        throw new InvalidOperationException($"Object {entry.Id} changed after preflight.");
+                    entry.DeletionStarted = true;
+                    entry.DeletePath = "ZDOMan.DestroyZDO";
+                    var start = PendingDestruction(manager).Count;
+                    manager.DestroyZDO(current);
+                    CheckQueued(entry.Id, start);
+                    continue;
+                }
                 if (!entry.Matches(current)) throw new InvalidOperationException("A planned object was replaced during location zone group deletion.");
                 if (retain?.Invoke(current) == true) throw new InvalidOperationException("A planned object became retained during reset; regeneration was not enabled.");
-                RemoveZDO(current, null, epicLoot, bounties, absolute, withinPlan, this);
+                RemoveZDO(current, null, epicLoot, bounties, absolute, withinPlan ??= WithinPlan, this);
                 if (single && !entry.DeletionStarted)
                     throw new InvalidOperationException($"Object {entry.Id} was excluded during zone deletion.");
             }
@@ -741,10 +805,12 @@ internal static class GameWorld
         var network = ZNet.instance;
         if (network == null) return false;
         var id = zdo.m_uid;
-        foreach (var player in network.GetPlayerList())
-            if (player.m_characterID == id) return true;
-        foreach (var peer in network.GetPeers())
-            if (peer.m_characterID == id) return true;
+        var players = network.GetPlayerList();
+        for (var i = 0; i < players.Count; i++)
+            if (players[i].m_characterID == id) return true;
+        var peers = network.GetPeers();
+        for (var i = 0; i < peers.Count; i++)
+            if (peers[i].m_characterID == id) return true;
         return false;
     }
 
